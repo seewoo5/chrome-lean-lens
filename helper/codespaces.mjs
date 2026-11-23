@@ -119,12 +119,32 @@ const BOOT_COMMAND = 'umask 077; mkdir -p "$HOME/.lean-lens" && cat > "$HOME/.le
 const STOP_COMMAND = 'P="$(cat "$HOME/.lean-lens/helper.pid" 2>/dev/null)"; [ -n "$P" ] && kill "$P" 2>/dev/null; for _ in $(seq 1 150); do kill -0 "$P" 2>/dev/null || break; sleep 0.2; done; true';
 
 /**
+ * Whether a `--clone-base` carries a user name or password (`https://user:token@host/`). Such a
+ * one is not given to a codespace: the helper there would have it on its command line and in
+ * the start script, both kept in the codespace (`~/.lean-lens/bootstrap.sh`, `started-as`),
+ * where anything running as the codespace's user reads them. A codespace clones and fetches
+ * with its own GitHub credentials instead.
+ */
+export function carriesCredentials(cloneBase) {
+  if (!cloneBase) return false;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*@/.test(String(cloneBase))) return true;
+  try {
+    const parsed = new URL(cloneBase);
+    return Boolean(parsed.username || parsed.password);
+  } catch {
+    return false;
+  }
+}
+const CREDENTIALS_REFUSED = "--clone-base with a user name or password is not given to a codespace, where the helper's command line is kept on disk. Leave it out with --codespaces: a codespace clones with its own GitHub credentials";
+
+/**
  * The script that sets up and starts the helper in a codespace: the helper's files, Node if
  * the codespace has none, elan, bubblewrap for the sandbox, then the helper itself with the
  * token chosen for this codespace. It prints `LEANLENS …` lines as it goes, and at the end
  * `LEANLENS READY {the helper's status}` or `LEANLENS-ERROR …`.
  */
-export function bootstrapScript({ files, token, repo, port = REMOTE_PORT, tidyMinutes = REMOTE_TIDY_MINUTES, sandbox = true, cloneBase = null, nodeVersion = NODE_VERSION }) {
+export function bootstrapScript({ files, token, repo, port = REMOTE_PORT, tidyMinutes = REMOTE_TIDY_MINUTES, sandbox = true, cloneBase = null, copies = null, nodeVersion = NODE_VERSION }) {
+  if (carriesCredentials(cloneBase)) throw new Error(CREDENTIALS_REFUSED);
   const base64 = (text) => Buffer.from(text, 'utf8').toString('base64');
   const status = `fetch(process.argv[1], { headers: { "X-Lean-Lens-Token": process.argv[2] } }).then(async (r) => { if (!r.ok) process.exit(1); process.stdout.write(await r.text()); }, () => process.exit(1))`;
   const settings = `const fs = require("fs"); let c = {}; try { c = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {} c.token = process.argv[2]; fs.writeFileSync(process.argv[1], JSON.stringify(c, null, 2) + "\\n", { mode: 0o600 });`;
@@ -193,7 +213,7 @@ fi
 # The codespace's own checkout is where the helper's copy starts from: its commits, not its
 # build, which the codespace's own setup may still be fetching (mathlib4's does that).
 CHECKOUT="\${LEAN_LENS_CHECKOUT:-\${CODESPACE_VSCODE_FOLDER:-/workspaces/${repo.split('/')[1]}}}"
-set -- "$DIR/lean-lens-helper.mjs" --port ${Number(port)} --cache "$DIR/cache" --builds "$BUILDS" $KEEP --allow ${quote(repo)}${sandbox ? '' : ' --no-sandbox'}${cloneBase ? ` --clone-base ${quote(cloneBase)}` : ''}
+set -- "$DIR/lean-lens-helper.mjs" --port ${Number(port)} --cache "$DIR/cache" --builds "$BUILDS" $KEEP --allow ${quote(repo)}${sandbox ? '' : ' --no-sandbox'}${cloneBase ? ` --clone-base ${quote(cloneBase)}` : ''}${copies ? ` --copies ${Number(copies)}` : ''}
 [ -d "$CHECKOUT/.git" ] && set -- "$@" --commits-only --link ${quote(`${repo}=`)}"$CHECKOUT"
 
 answers() { "$NODE" -e '${status}' "http://127.0.0.1:${Number(port)}/status" ${quote(token)} 2>/dev/null; }
@@ -265,16 +285,29 @@ function explain(result) {
 
 /**
  * @param {object} options
- *   `config`, `save`: the helper's settings (the codespace of each repository is remembered there);
+ *   `config`, `update`: the helper's settings, as it holds them (read only) and the one way to
+ *   change them (see the helper's `loadConfig`): the codespace of each repository is remembered there;
  *   `run`: the helper's command runner; `log`; `gh`: the program to call;
  *   `sandbox`: false when the reader accepted running without one (`--no-sandbox`);
  *   `keep`: leave codespaces running when they are idle and when the helper stops;
+ *   `copies`: how many copies of a repository the helper there keeps (its `--copies`), when said;
  *   `recordsDir`: the folder where the codespaces made for runs without a sandbox are noted.
  * @returns `{check, runJob, request, notify, touch, rest, shutdown, inventory, ours, stop, remove, tidy}`
  */
-export function createCodespaces({ config, save, run, log, gh = 'gh', sandbox = true, keep = false, recordsDir = null, remotePort = REMOTE_PORT, cloneBase = null, pollMs = 1500, keepAliveMs = KEEP_ALIVE_MS, retryMs = 10 * 1000, machine = MACHINE, helperDir = here }) {
+export function createCodespaces({ config, update, run, log, gh = 'gh', sandbox = true, keep = false, recordsDir = null, remotePort = REMOTE_PORT, cloneBase = null, pollMs = 1500, keepAliveMs = KEEP_ALIVE_MS, retryMs = 10 * 1000, machine = MACHINE, copies = null, helperDir = here }) {
   if (!/^[A-Za-z0-9]+$/.test(machine)) throw new Error(`Not a codespace machine name: ${machine}`);
-  if (!config.codespaces || typeof config.codespaces !== 'object') config.codespaces = {};
+  // (Refused when the helper starts, before any codespace is asked for: see `carriesCredentials`.)
+  if (carriesCredentials(cloneBase)) throw new Error(CREDENTIALS_REFUSED);
+  // (Read from the helper's view of its settings, which follows every change: each time anew.)
+  const isMap = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  const remembered = () => (isMap(config.codespaces) ? config.codespaces : {});
+  const setAside = () => (Array.isArray(config.retired) ? config.retired : []);
+  /** Change the settings' `codespaces` and `retired` (made when missing), as the file has them now. */
+  const change = (mutate) => update((settings) => {
+    if (!isMap(settings.codespaces)) settings.codespaces = {};
+    if (!Array.isArray(settings.retired)) settings.retired = [];
+    mutate(settings);
+  });
   const sessions = new Map(); // repo → {name, token, port, tunnel, sandbox}
   const connecting = new Map(); // repo → promise of its session
   // The codespaces this helper made for runs without a sandbox and has not deleted yet:
@@ -282,7 +315,6 @@ export function createCodespaces({ config, save, run, log, gh = 'gh', sandbox = 
   const alone = new Map();
   const instance = randomBytes(8).toString('hex'); // this helper, among those that share `recordsDir`
   running.add(instance);
-  if (!Array.isArray(config.retired)) config.retired = [];
   let stopping = false;
 
   async function must(args, options) {
@@ -311,8 +343,8 @@ export function createCodespaces({ config, save, run, log, gh = 'gh', sandbox = 
    */
   async function inventory() {
     const named = new Map(); // identifier → what to add to its listing
-    const earlier = new Set(config.retired.filter((old) => old && isCodespaceName(old.name)).map((old) => old.name));
-    for (const lasting of Object.values(config.codespaces)) {
+    const earlier = new Set(setAside().filter((old) => old && isCodespaceName(old.name)).map((old) => old.name));
+    for (const lasting of Object.values(remembered())) {
       if (lasting && isCodespaceName(lasting.name)) {
         if (lasting.confined === true) named.set(lasting.name, {}); else earlier.add(lasting.name);
       }
@@ -359,8 +391,8 @@ export function createCodespaces({ config, save, run, log, gh = 'gh', sandbox = 
   /** Set up and start the helper in a codespace (starting the codespace if it was stopped). */
   async function boot(name, repo, token, say) {
     const script = bootstrapScript({
-      files: Object.fromEntries(['lean-lens-helper.mjs', 'convert.mjs', 'live.mjs'].map((file) => [file, readFileSync(path.join(helperDir, file), 'utf8')])),
-      token, repo, port: remotePort, sandbox, cloneBase,
+      files: Object.fromEntries(['lean-lens-helper.mjs', 'convert.mjs', 'fetch-proxy.mjs', 'live.mjs'].map((file) => [file, readFileSync(path.join(helperDir, file), 'utf8')])),
+      token, repo, port: remotePort, sandbox, cloneBase, copies,
     });
     const result = await run(gh, ['codespace', 'ssh', '-c', name, '--', BOOT_COMMAND], {
       input: script,
@@ -444,19 +476,23 @@ export function createCodespaces({ config, save, run, log, gh = 'gh', sandbox = 
    * those versions also took over a codespace by its name, so it need not be one the helper made.
    */
   function retire(repo, all) {
-    const known = config.codespaces[repo];
-    delete config.codespaces[repo];
+    const known = remembered()[repo];
     // (A listing that is cut short does not say that a codespace is gone: then it is set aside
     // whichever version made it, since it may well be there.)
     const there = Boolean(known) && all.some((entry) => entry.name === known.name);
-    if (known && isCodespaceName(known.name) && !there && all.length >= LIST_LIMIT) {
-      if (!config.retired.some((old) => old && old.name === known.name)) config.retired.push({ name: known.name, repo });
+    const cutShort = Boolean(known) && isCodespaceName(known.name) && !there && all.length >= LIST_LIMIT;
+    const earlier = Boolean(known) && isCodespaceName(known.name) && known.confined !== true && there;
+    change((settings) => {
+      // (Forgotten if the settings still name that one: another process may have named a new one.)
+      const now = settings.codespaces[repo];
+      if (now && now.name === known.name) delete settings.codespaces[repo];
+      if ((cutShort || earlier) && !settings.retired.some((old) => old && old.name === known.name)) settings.retired.push({ name: known.name, repo });
+    });
+    if (cutShort) {
       log(`${repo}: the codespace ${known.name} is not among the ${LIST_LIMIT} codespaces GitHub listed, so it is not used any more, and a new one is made. If it is still there, delete it with: gh codespace delete -c ${known.name}`);
-    } else if (known && isCodespaceName(known.name) && known.confined !== true && there) {
-      if (!config.retired.some((old) => old && old.name === known.name)) config.retired.push({ name: known.name, repo });
+    } else if (earlier) {
       log(`${repo}: the codespace ${known.name}, which an earlier version of the helper used, is not used any more: code may have run in it without a sandbox. A new one is made. It may be a codespace of yours that the earlier version took over by its name, so it is left as it is; if you do not need it, delete it with: gh codespace delete -c ${known.name}`);
     }
-    save();
   }
 
   /** Connect to a repository's lasting codespace, where the sandbox confines each run. */
@@ -468,7 +504,7 @@ export function createCodespaces({ config, save, run, log, gh = 'gh', sandbox = 
     // and the name shown for it: that could be another helper's (the two would stop each
     // other's runs), or one in which code ran without a sandbox. Nor one noted as made for a
     // run without a sandbox, whatever it is called by now.
-    let known = config.codespaces[repo];
+    let known = remembered()[repo];
     const noted = new Set(notes().map((entry) => entry.name));
     let space = known && known.confined === true && !noted.has(known.name) ? all.find((entry) => entry.name === known.name) : null;
     if (known && !space) {
@@ -478,8 +514,7 @@ export function createCodespaces({ config, save, run, log, gh = 'gh', sandbox = 
     if (!space) space = { name: await create(repo, displayNameFor(repo), RETENTION, say), state: 'Available' };
     if (!isCodespaceName(space.name)) throw new Error(`\`gh codespace create\` answered with something that is no codespace's identifier, so nothing is run: ${tail(space.name, 80)}`);
     const token = known && typeof known.token === 'string' ? known.token : randomBytes(24).toString('base64url');
-    config.codespaces[repo] = { name: space.name, token, confined: true };
-    save();
+    change((settings) => { settings.codespaces[repo] = { name: space.name, token, confined: true }; });
     await settled(space.name, say);
     say(space.state === 'Available' ? `Setting up Lean in the codespace ${space.name}` : `Starting the codespace ${space.name}`);
     const status = await boot(space.name, repo, token, say).catch(async (error) => {
@@ -720,11 +755,15 @@ export function createCodespaces({ config, save, run, log, gh = 'gh', sandbox = 
       }
       throw failure;
     };
-    const order = { repo: job.repo, sha: job.sha, pr: job.pr, paths: job.paths };
-    let answer = await send('POST', '/run', order);
+    // The run, and every question about it, names where the commit is being read (the pull
+    // request and the side of it): the helper there keeps results apart by that, as this one does.
+    const at = { pr: job.pr || undefined, side: job.side || undefined };
+    const where = `repo=${encodeURIComponent(job.repo)}&sha=${job.sha}${at.pr ? `&pr=${Number(at.pr)}` : ''}${at.side ? `&side=${encodeURIComponent(at.side)}` : ''}`;
+    const order = { repo: job.repo, sha: job.sha, ...at, paths: job.paths };
+    let answer = await send('POST', '/v2/run', order);
     if (answer.status === 403) {
-      await send('POST', '/allow', { repo: job.repo });
-      answer = await send('POST', '/run', order);
+      await send('POST', '/v2/allow', { repo: job.repo });
+      answer = await send('POST', '/v2/run', order);
     }
     if (answer.status !== 200 || !answer.json) throw new Error(`The helper in the codespace refused the run: ${(answer.json && answer.json.error) || `HTTP ${answer.status}`}`);
     let status = answer.json;
@@ -741,13 +780,13 @@ export function createCodespaces({ config, save, run, log, gh = 'gh', sandbox = 
       job.detail = status.detail;
       job.done = Math.min(Number(status.done) || 0, job.paths.length);
       await sleep(pollMs);
-      status = (await send('GET', `/job?repo=${encodeURIComponent(job.repo)}&sha=${job.sha}`)).json || { state: 'error', error: 'The helper in the codespace gave no status' };
+      status = (await send('GET', `/job?${where}`)).json || { state: 'error', error: 'The helper in the codespace gave no status' };
     }
     for (const note of status.notes || []) job.note(note);
     // The results come here, where they stay when the codespace stops.
     let stored = 0;
     for (const file of job.paths) {
-      const result = (await send('POST', '/file', { repo: job.repo, sha: job.sha, path: file })).json || {};
+      const result = (await send('POST', '/file', { repo: job.repo, sha: job.sha, ...at, path: file })).json || {};
       if (result.state === 'ready' && result.data) { store(file, result.data); stored += 1; } else fail(file, result.error || status.error || 'Lean gave no result for this file');
     }
     job.done = job.paths.length;
@@ -791,9 +830,10 @@ export function createCodespaces({ config, save, run, log, gh = 'gh', sandbox = 
   /** Delete one of this helper's codespaces by name, and forget it. */
   async function remove(name) {
     await must(['codespace', 'delete', '-c', name, '--force'], { timeoutMs: 3 * 60 * 1000 });
-    for (const [repo, known] of Object.entries(config.codespaces)) if (!known || known.name === name) delete config.codespaces[repo];
-    config.retired = config.retired.filter((old) => old && old.name !== name);
-    save();
+    change((settings) => {
+      for (const [repo, known] of Object.entries(settings.codespaces)) if (!known || known.name === name) delete settings.codespaces[repo];
+      settings.retired = settings.retired.filter((old) => old && old.name !== name);
+    });
     forgetNote(name);
   }
 

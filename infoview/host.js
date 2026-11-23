@@ -12,6 +12,9 @@
  */
 (function (scope) {
   const POLL_WAIT_MS = 20000;
+  // The helper's version this page needs (its answers say it, `helper`): as the background
+  // script's HELPER_NEEDED, with which it changes.
+  const HELPER_NEEDED = 2;
   const KEEP_ALIVE_MS = 10000;
   const CONFIG_KEY = 'lean_lens_infoview_config';
   // Notifications whose last one for each file is kept, for an infoview that asks after it came.
@@ -106,7 +109,7 @@
       this.render();
       try {
         if (allow) {
-          const allowed = await this.env.request('/allow', { repo: target.repo });
+          const allowed = await this.env.request('/v2/allow', { repo: target.repo });
           if (!allowed || !allowed.ok) { this.refused = allowed || { state: 'offline' }; return; }
         }
         await this.openFile(target.path, false, target);
@@ -120,7 +123,8 @@
     async openFile(path, restart = false, target = null) {
       const of = target || this.session;
       if (!of) return;
-      const answer = await this.env.request('/live/open', { repo: of.repo, sha: of.sha, pr: of.pr || undefined, path, restart: restart || undefined });
+      // (The infoview follows the pull request's own side: Lean runs in that pull request's copy.)
+      const answer = await this.env.request('/v2/live/open', { repo: of.repo, sha: of.sha, pr: of.pr || undefined, side: of.pr ? 'head' : undefined, path, restart: restart || undefined });
       if (!answer || !answer.session) {
         // Not started (or no longer there): say why. A running session's own end comes from its poll.
         if (!this.session) this.refused = answer || { state: 'offline' };
@@ -159,7 +163,7 @@
     stop(why) {
       const session = this.session;
       if (!session) return;
-      this.env.request('/live/close', { repo: session.repo, sha: session.sha, session: session.id });
+      this.env.request('/v2/live/close', { repo: session.repo, sha: session.sha, session: session.id });
       this.endSession(why || null);
     }
 
@@ -177,7 +181,7 @@
     async pollLoop(session) {
       let failures = 0;
       while (this.session === session) {
-        const answer = await this.env.request('/live/poll',
+        const answer = await this.env.request('/v2/live/poll',
           { repo: session.repo, sha: session.sha, session: session.id, after: session.after, rev: session.rev, wait: POLL_WAIT_MS }, POLL_WAIT_MS + 20000);
         if (this.session !== session) return;
         if (!answer || typeof answer.rev !== 'number') {
@@ -317,7 +321,7 @@
         session.flushing = false;
         const messages = session.outbox.splice(0);
         if (!messages.length || this.session !== session) return;
-        const answer = await this.env.request('/live/send', { repo: session.repo, sha: session.sha, session: session.id, messages }, 30000);
+        const answer = await this.env.request('/v2/live/send', { repo: session.repo, sha: session.sha, session: session.id, messages }, 30000);
         if (answer && answer.sent === messages.length) return;
         // Not delivered (Lean is not running there): the requests among them fail.
         for (const message of messages) {
@@ -538,12 +542,17 @@
           headers: { 'X-Lean-Lens-Token': s.helperToken, 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
           signal: AbortSignal.timeout(timeoutMs),
-          keepalive: path === '/live/close'
+          redirect: 'error',
+          keepalive: path === '/v2/live/close'
         });
         direct = true;
         if (response.status === 401) return { state: 'unauthorized' };
         const json = await response.json().catch(() => null);
-        if (response.status === 403) return { state: 'not_allowed', repo: json && json.repo };
+        // (An older helper's answer, whatever it says, is not used: see the background script's
+        // HELPER_NEEDED.)
+        if (!json) return { state: 'error', error: `The helper answered ${response.status}` };
+        if (!(Number(json.helper) >= HELPER_NEEDED)) return { state: 'old' };
+        if (response.status === 403) return { state: 'not_allowed', repo: json.repo };
         if (response.status === 404) return { state: 'old' };
         if (!response.ok || !json) return { state: 'error', error: (json && json.error) || `The helper answered ${response.status}` };
         return json;

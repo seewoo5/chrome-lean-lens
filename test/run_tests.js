@@ -974,13 +974,13 @@ for (const action of ['SET_SETTINGS', 'CLEAR_CACHE', 'TEST_HELPER']) {
   // (Answers come from the worker's own realm: they are compared as plain copies.)
   const askAs = (url, request) => new Promise((resolve) => workerListeners[0](Object.assign({ action: 'HELPER_LIVE' }, request), { url }, (res) => resolve(JSON.parse(JSON.stringify(res)))));
   const panelUrl = 'chrome-extension://lean-lens-test/infoview/host.html#0123456789abcdef';
-  const open = { path: '/live/open', body: { repo: 'o/r', sha: 'a'.repeat(40), path: 'A.lean' } };
+  const open = { path: '/v2/live/open', body: { repo: 'o/r', sha: 'a'.repeat(40), path: 'A.lean' } };
   asyncChecks.push((async () => {
     assert.deepStrictEqual(await askAs('https://github.com/o/r/pull/1/files', open), { state: 'error', error: 'Not asked by the infoview' }, 'a page\'s content script cannot use the panel\'s requests');
-    assert.deepStrictEqual(await askAs(undefined, { path: '/allow', body: { repo: 'o/r' } }), { state: 'error', error: 'Not asked by the infoview' }, 'nor can a sender without an address');
+    assert.deepStrictEqual(await askAs(undefined, { path: '/v2/allow', body: { repo: 'o/r' } }), { state: 'error', error: 'Not asked by the infoview' }, 'nor can a sender without an address');
     assert.deepStrictEqual(await askAs('chrome-extension://lean-lens-test/infoview/host.html.evil', open), { state: 'error', error: 'Not asked by the infoview' }, 'nor a page whose address only starts like the panel\'s');
     assert.deepStrictEqual(await askAs(panelUrl, { path: '/clean', body: {} }), { state: 'error', error: 'Unknown request' }, 'the panel gets only its own requests made');
-    assert.deepStrictEqual(await askAs(panelUrl, { path: '/live/open' }), { state: 'error', error: 'Unknown request' }, 'a request without a body is refused');
+    assert.deepStrictEqual(await askAs(panelUrl, { path: '/v2/live/open' }), { state: 'error', error: 'Unknown request' }, 'a request without a body is refused');
     assert.deepStrictEqual(await askAs(panelUrl, open), { state: 'off' }, 'the panel\'s request goes to the helper (which is off here)');
   })());
 }
@@ -1579,6 +1579,19 @@ console.log("   ✓ DifferentProofs cases verified.\n");
 // 22. Real Lean, from the local helper. SubVerso's output for test/fixtures/Sample.lean (made by
 //     running Lean on it) becomes the data the extension reads; the worker and the page use it.
 console.log("22. Testing real Lean data (the local helper)...");
+// Some checks here try the real sandbox, and can only do so where it works: on macOS, outside
+// any sandbox of the tests' own. Where it does not, they are not run, and the end of the run
+// says which. With LEAN_LENS_REQUIRE_SANDBOX=1 in the environment that is a failure instead:
+// for the machine that is to vouch for the sandbox (see the README, under Development).
+const requireSandbox = /^(1|true|yes)$/i.test(process.env.LEAN_LENS_REQUIRE_SANDBOX || '');
+const notRun = [];
+/** Whether a check of the real sandbox can be made. If not: noted, or a failure when the sandbox is required. */
+const sandboxCheck = (holds, what, why = '') => {
+  if (holds) return true;
+  if (requireSandbox) assert.fail(`LEAN_LENS_REQUIRE_SANDBOX is set, and ${what}${why ? `: ${why}` : ''}`);
+  notRun.push(what);
+  return false;
+};
 {
   const { pathToFileURL } = require('url');
   const os = require('os');
@@ -1874,21 +1887,424 @@ console.log("22. Testing real Lean data (the local helper)...");
       // The sandbox profile (macOS): only the paths given, no network unless asked, and a
       // checkout's own `.git` kept as it is.
       const copy = '/Users/me/Library/Caches/lean-lens/repos/o/r';
-      const profile = helper.seatbeltProfile({ readable: ['/opt/lean'], writable: [copy], guarded: [`${copy}/.git`], home: '/Users/me' });
-      assert(profile.includes('(deny network*)'));
-      assert(!helper.seatbeltProfile({ network: true, readable: ['/opt/lean'] }).includes('(deny network*)'), 'network only when asked');
-      assert(profile.includes('(deny file-read* (subpath "/Users")'), profile);
-      assert(profile.includes(`(allow file-read* (subpath "/opt/lean") (subpath "${copy}"))`), profile);
+      const profile = helper.seatbeltProfile({ readable: ['/opt/lean'], writable: [copy], guarded: [`${copy}/.git`] });
+      // Nothing is allowed that the profile does not name: no opening of applications, no
+      // system service but the one listed, no terminal, no other process.
+      assert(profile.includes('(deny default)') && !profile.includes('(allow default)'), profile);
+      assert(!/lsopen|appleevent|pasteboard|launchservices|\/dev\/tty/i.test(profile), 'none of these is allowed');
+      assert.deepStrictEqual(profile.match(/\(allow mach-lookup[^\n]*/g), ['(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))'], 'one system service');
+      assert(profile.includes('(allow signal (target same-sandbox))') && !/\(allow signal\)/.test(profile), 'signals to its own processes only');
+      // (A profile's default leaves `process-info*` open, so it is refused by name first.)
+      assert(profile.includes('(deny process-info* nvram* iokit-get-properties)'));
+      assert(profile.indexOf('(allow process-info* (target same-sandbox))') > profile.indexOf('(deny process-info*'), profile);
+      assert(profile.indexOf('(deny sysctl-read (sysctl-name-prefix "kern.proc"))') > profile.indexOf('(allow sysctl-read)'), 'no arguments of other processes through sysctl');
+      assert(profile.includes('(literal "/dev/null")') && profile.includes('(literal "/dev/urandom")') && !profile.includes('(subpath "/dev")'), 'of the devices, the plain ones');
+      // Files are read by name too: the system's own, and the paths given. No rule allows
+      // reading without saying where, and none names a folder that holds what is the user's
+      // or this machine's own (`/opt` is there only as the path given above).
+      const reads = profile.match(/\(allow file-read[^\n]*/g);
+      assert(/^\(allow file-read-metadata( \(literal "[^"]*"\))+\)$/.test(reads[2]), 'above an allowed path, single folders, looked at and no more');
+      assert(reads.length === 3 && reads.every((rule) => /^\(allow file-read\S*( file-map-executable)? \((subpath|literal) "/.test(rule)), reads.join('\n'));
+      const named = (profile.match(/\(allow file-read\*[^\n]*/g).join(' ').match(/\((?:subpath|literal) "[^"]*"\)/g));
+      for (const broad of ['/', '/usr', '/System', '/System/Volumes', '/Library', '/Applications', '/Users', '/Volumes', '/opt', '/usr/local', '/private', '/private/etc', '/private/var', '/private/tmp', '/private/var/folders', os.homedir()]) {
+        assert(!named.includes(`(subpath "${broad}")`), `${broad} is not readable as a whole`);
+        if (broad !== '/') assert(!named.includes(`(literal "${broad}")`), `${broad} cannot be listed`);
+      }
+      assert(named.includes('(subpath "/usr/lib")') && named.includes('(subpath "/System/Library")'), 'the system\'s libraries');
+      // Of `/private/etc/ssl`, where a machine's own keys and TLS settings go, the two files
+      // git and curl read: OpenSSL's settings and the authorities' certificates.
+      assert(named.includes('(literal "/private/etc/ssl/openssl.cnf")') && named.includes('(literal "/private/etc/ssl/cert.pem")'), 'and the certificates');
+      assert.deepStrictEqual(named.filter((rule) => rule.includes('/private/etc/ssl')).sort(), ['(literal "/private/etc/ssl/cert.pem")', '(literal "/private/etc/ssl/openssl.cnf")'], 'and nothing else there');
+      // The network: none, or one port on this machine, where the helper's proxy listens.
+      assert(!profile.includes('network'), 'no network unless asked');
+      const online = helper.seatbeltProfile({ proxySocket: '/private/var/folders/x/T/lean-lens-a "b"/proxy', readable: ['/opt/lean'] });
+      assert.deepStrictEqual(online.match(/\([a-z]+ network[^\n]*/g), ['(allow network-outbound (remote unix-socket (path-literal "/private/var/folders/x/T/lean-lens-a \\"b\\"/proxy")))'], online);
+      assert(!/tcp|localhost/.test(online), 'no port of this machine either: the proxy is a socket file');
+      // (For a git too old to go through a socket file: one port of this machine.)
+      const onPort = helper.seatbeltProfile({ proxyPort: 51234, readable: ['/opt/lean'] });
+      assert.deepStrictEqual(onPort.match(/\([a-z]+ network[^\n]*/g), ['(allow network-outbound (remote tcp "localhost:51234"))'], onPort);
+      assert(!/mDNSResponder|"\*:/.test(online), 'no name lookups and no other machine: the proxy does both');
+
+      // The proxy the sandbox is given for fetching (fetch-proxy.mjs). Which addresses it
+      // connects to: other machines out on the internet, and nothing nearer.
+      const fetchProxy = await import(pathToFileURL(path.join(helperDir, 'fetch-proxy.mjs')).href);
+      const { refusalFor, targetOf } = fetchProxy;
+      for (const address of ['8.8.8.8', '140.82.112.3', '172.32.0.1', '100.128.0.1', '2606:4700::1111', '::ffff:8.8.8.8', '64:ff9b::808:808']) {
+        assert.strictEqual(refusalFor(address), null, `${address} is out on the internet`);
+      }
+      for (const address of [
+        '127.0.0.1', '127.255.255.254', '0.0.0.0', '0.1.2.3', '10.0.0.1', '172.16.0.1', '172.31.255.255', '192.168.1.1', '100.64.0.1', '100.127.255.255',
+        '169.254.169.254', '224.0.0.251', '255.255.255.255', '192.0.0.1', '198.18.0.1',
+        '::', '::1', '0:0:0:0:0:0:0:1', 'fc00::1', 'fd00:1234::1', 'fe80::1', 'febf::1', 'ff02::1', '4000::1', '100::1',
+        // An IPv4 address inside an IPv6 one, in each way of writing that.
+        '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:10.0.0.1', '::ffff:c0a8:101', '::127.0.0.1', '::7f00:1', '64:ff9b::7f00:1', '64:ff9b::10.0.0.1', '2002:7f00:1::1', '2002:c0a8:101::',
+        // Not addresses.
+        'fe80::1%en0', 'localhost', 'example.com', '', '1.2.3', '1.2.3.4.5', '256.1.1.1', '0x7f.0.0.1', '2130706433', '::ffff:1.2.3', 'gggg::1',
+      ]) {
+        assert.notStrictEqual(refusalFor(address), null, `${address} is refused`);
+      }
+      {
+        // A command takes with it what it left running where that is asked for (`endGroup`).
+        let run = null;
+        helper.createHelper({ cacheDir: path.join(root, 'cache-run'), log: () => {}, sandbox: false, codespaces: (given) => { run = given.run; return { shutdown() {} }; } });
+        const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+        const leave = ['/bin/sh', ['-c', 'sleep 60 > /dev/null 2>&1 & echo $!']];
+        const left = Number((await run(...leave)).stdout);
+        const ended = Number((await run(...leave, { endGroup: true })).stdout);
+        try {
+          assert(left > 0 && ended > 0 && alive(left), 'a program left running stays, as a rule');
+          for (let i = 0; i < 40 && alive(ended); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+          assert(!alive(ended), 'and is stopped with its command where that is asked for');
+        } finally {
+          try { process.kill(left, 'SIGKILL'); } catch { /* gone */ }
+        }
+        // A command is over when it exits, whatever a program it started does with its output.
+        // Here one leaves the command's process group, so that stopping the group does not
+        // find it, and keeps the output open for four seconds more. (Then it ends by itself.)
+        if (spawnSync('/usr/bin/perl', ['-MPOSIX', '-e', '1']).status === 0) {
+          // (The command waits until that program has a session of its own: before that it
+          // is in the command's process group, and would be stopped with it.)
+          const holder = "pipe(R, W); if (fork) { close W; sysread(R, $x, 1); exit 0 } close R; POSIX::setsid(); close W; sleep 4; print qq(late\n)";
+          const order = [];
+          const began = Date.now();
+          const result = await run('/bin/sh', ['-c', `/usr/bin/perl -MPOSIX -e '${holder}'; echo main`], { endGroup: true, drainMs: 300, onExit: () => order.push(['exit', Date.now() - began]) });
+          order.push(['resolved', Date.now() - began]);
+          assert.strictEqual(result.code, 0);
+          assert.strictEqual(result.stdout, 'main\n', 'what the command itself wrote is kept');
+          assert.deepStrictEqual(order.map(([what]) => what), ['exit', 'resolved'], 'what is done at its exit comes before the run goes on');
+          assert(order[0][1] < 2000 && order[1][1] < 2500, `it does not wait for the output to be let go of: ${JSON.stringify(order)}`);
+          assert(order[1][1] - order[0][1] >= 250, 'but it does wait a moment for it');
+        }
+        // And a command that takes longer than it may is stopped, and said to have been.
+        const began = Date.now();
+        const slow = await run('/bin/sh', ['-c', 'sleep 30'], { timeoutMs: 300 });
+        assert(slow.timedOut === true && slow.code !== 0 && Date.now() - began < 5000, JSON.stringify(slow));
+        assert.strictEqual((await run('/bin/sh', ['-c', 'true'], { timeoutMs: 5000 })).timedOut, undefined);
+        // --fetch-timeout: how long the step with the network may take, in minutes. It is the
+        // deadline of that step and of no other.
+        const cacheT = path.join(root, 'cache-timeout');
+        assert.strictEqual(helper.createHelper({ cacheDir: cacheT, log: () => {}, sandbox: false }).fetchMinutes, 60, 'an hour unless told otherwise');
+        for (const bad of ['0', '-5', 'soon', 'Infinity', '']) {
+          assert.throws(() => helper.createHelper({ cacheDir: cacheT, log: () => {}, sandbox: false, fetchTimeout: bad }), /fetching dependencies may take is a number of minutes, more than 0/, JSON.stringify(bad));
+        }
+        const hurried = helper.createHelper({ cacheDir: cacheT, log: () => {}, sandbox: false, fetchTimeout: '0.005' });
+        assert.strictEqual(hurried.fetchMinutes, 0.005);
+        const scratchT = path.join(root, 'scratch-timeout');
+        const fetchBegan = Date.now();
+        const late = await hurried.untrusted('/bin/sh', ['-c', 'sleep 30'], { scratch: scratchT, network: true });
+        assert(late.timedOut === true && Date.now() - fetchBegan < 5000, `the fetching step is stopped after --fetch-timeout: ${JSON.stringify(late)}`);
+        const other = await hurried.untrusted('/bin/sh', ['-c', 'sleep 1; echo done'], { scratch: scratchT });
+        assert(other.timedOut === undefined && other.stdout === 'done\n', 'a step without the network is not');
+        hurried.shutdown();
+        // And as the command line takes it.
+        const cli = (...args) => spawnSync(process.execPath, [path.join(helperDir, 'lean-lens-helper.mjs'), '--cache', cacheT, ...args], { encoding: 'utf8', timeout: 20000 });
+        const refusedCli = cli('--fetch-timeout', 'never');
+        assert(refusedCli.status !== 0 && /fetching dependencies may take is a number of minutes/.test(refusedCli.stderr + refusedCli.stdout), refusedCli.stderr);
+        assert.match(cli('--help').stdout, /--fetch-timeout MINUTES/);
+        assert.match(fs.readFileSync(path.join(helperDir, '..', 'README.md'), 'utf8'), /\| `--fetch-timeout MINUTES` \|/);
+        // The port for old tools on macOS is asked for by name, and documented.
+        const withFallback = cli('--proxy-port-fallback', '--help');
+        assert(withFallback.status === 0 && /--proxy-port-fallback {2,}on macOS/.test(withFallback.stdout), withFallback.stderr);
+        assert.match(fs.readFileSync(path.join(helperDir, '..', 'README.md'), 'utf8'), /\| `--proxy-port-fallback` \|/);
+      }
+      // This machine's own addresses, however they are written.
+      assert(refusalFor('93.184.216.34', ['93.184.216.34']) && refusalFor('::ffff:93.184.216.34', ['93.184.216.34']) && refusalFor('2606:4700::1111', ['2606:4700:0:0:0:0:0:1111']));
+      assert.strictEqual(refusalFor('93.184.216.34', ['93.184.216.35', 'fe80::1%en0']), null);
+      // The networks it is on, which need not have private addresses (`address/prefix length`,
+      // as `os.networkInterfaces()` gives them).
+      const on = 'on a network this machine is on';
+      assert.strictEqual(refusalFor('93.184.216.99', ['93.184.216.34/24']), on);
+      assert.strictEqual(refusalFor('::ffff:93.184.216.99', ['93.184.216.34/24']), on);
+      assert.strictEqual(refusalFor('93.184.216.34', ['93.184.216.34/24']), 'this machine');
+      assert.strictEqual(refusalFor('93.184.217.1', ['93.184.216.34/24']), null, 'the next network is not');
+      assert.strictEqual(refusalFor('93.184.217.1', ['93.184.216.34/23']), on, 'a prefix that ends inside a byte');
+      assert.strictEqual(refusalFor('93.184.218.1', ['93.184.216.34/23']), null);
+      assert.strictEqual(refusalFor('2606:4700:1:2::9', ['2606:4700:1:2:aaaa::1/64', '10.0.0.5/8']), on);
+      assert.strictEqual(refusalFor('2606:4700:1:3::9', ['2606:4700:1:2:aaaa::1/64']), null);
+      assert.strictEqual(refusalFor('2606:4700:1:2::9', ['93.184.216.34/24']), null, 'an IPv4 network says nothing of an IPv6 address');
+      // (An interface that routes everything is no local network.)
+      assert.strictEqual(refusalFor('8.8.8.8', ['10.0.0.1/0', '1.2.3.4/4', '2000::1/3', 'nonsense/24', '9.9.9.9/99']), null);
+      // Teredo: an IPv6 address that is a tunnel to an IPv4 one.
+      assert(refusalFor('2001:0:4136:e378:8000:63bf:3fff:fdd2') && refusalFor('2001::1'));
+      assert.strictEqual(refusalFor('2001:1::1'), null);
+      assert.deepStrictEqual(targetOf('github.com:443'), { host: 'github.com', port: 443 });
+      assert.deepStrictEqual(targetOf('[2606:4700::1111]:443'), { host: '2606:4700::1111', port: 443 });
+      for (const bad of ['github.com', 'a b:443', 'http://github.com/', 'github.com:', ':443', 'a:1:2', '[::1]', 'x:443\r\nHost: y', undefined]) assert.strictEqual(targetOf(bad), null, String(bad));
+      {
+        // The proxy itself, asked as curl and git ask it. Its targets here are servers made
+        // for the test on this machine, which it refuses unless the test lets one through.
+        const net = require('net');
+        const listening = (server) => new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+        const echo = net.createServer((socket) => socket.on('data', (data) => socket.write(`echo:${data}`)));
+        const echoPort = await listening(echo);
+        const said = [];
+        // (192.0.2.x are addresses kept for examples: nothing is there, and a connection is not made.)
+        const names = {
+          'outside.test': ['10.1.2.3', '127.0.0.1'], 'neighbour.test': ['93.184.216.99'],
+          'second.test': ['192.0.2.1', '127.0.0.1'], 'none.test': ['192.0.2.1', '192.0.2.2'],
+        };
+        const stale = [];
+        const proxy = await fetchProxy.startFetchProxy({
+          log: (line) => stale.push(line), maxTunnels: 2, connectTimeoutMs: 300, silentMs: 400,
+          own: () => ['93.184.216.34/24'],
+          allowTarget: (host, port) => (host === '127.0.0.1' || host === 'second.test' || host === 'none.test') && port === echoPort,
+          lookup: async (name) => (names[name] ? names[name].map((address) => ({ address })) : Promise.reject(new Error('ENOTFOUND'))),
+        });
+        // One exchange with the proxy, in SOCKS5 as curl and git speak it: `who` is the
+        // address a session gave (its name and password are sent), or null for a client that
+        // has none to send, or a string of other bytes to send as they are. Resolves to where
+        // it ended: 'no way in' (a password is wanted), 'wrong password', `reply N` (0: the
+        // connection is made; then what came back for `then` follows), or '' (closed).
+        const v6 = (...words) => Buffer.from(words.flatMap((word) => [word >> 8, word & 0xff]));
+        const ask = (who, host, port, then = null, at = proxy) => new Promise((resolve) => {
+          const socket = at.socket ? net.connect(at.socket) : net.connect(at.port, at.host || '127.0.0.1');
+          const [, name, password] = (who && /^socks5h:\/\/([^:]+):([^@]+)@/.exec(who)) || [];
+          const address = Buffer.isBuffer(host) ? Buffer.concat([Buffer.from([4]), host])
+            : net.isIPv4(String(host)) ? Buffer.from([1, ...String(host).split('.').map(Number)])
+              : Buffer.concat([Buffer.from([3, Buffer.byteLength(String(host), 'latin1')]), Buffer.from(String(host), 'latin1')]);
+          let got = Buffer.alloc(0);
+          let stage = 0;
+          let result = '';
+          socket.on('connect', () => socket.write(who !== null && !name ? who : Buffer.from(name ? [5, 2, 0, 2] : [5, 1, 0])));
+          socket.on('data', (data) => {
+            got = Buffer.concat([got, data]);
+            if (stage === 0 && got.length >= 2) {
+              if (got[1] !== 2) { result = 'no way in'; socket.end(); return; }
+              got = got.subarray(2); stage = 1;
+              socket.write(Buffer.concat([Buffer.from([1, name.length]), Buffer.from(name), Buffer.from([password.length]), Buffer.from(password)]));
+            }
+            if (stage === 1 && got.length >= 2) {
+              if (got[1] !== 0) { result = 'wrong password'; socket.end(); return; }
+              got = got.subarray(2); stage = 2;
+              socket.write(Buffer.concat([Buffer.from([5, 1, 0]), address, Buffer.from([port >> 8, port & 0xff])]));
+            }
+            if (stage === 2 && got.length >= 10) {
+              result = `reply ${got[1]}`;
+              got = got.subarray(10); stage = 3;
+              if (then) socket.write(then);
+            }
+            if (stage === 3 && then && got.includes(`echo:${then}`)) { result += ` ${got}`; socket.end(); }
+          });
+          socket.on('close', () => resolve(result));
+          socket.on('error', () => resolve(result));
+        });
+        // A connection that is made and held: resolves to its socket once the proxy has answered.
+        const hold = (who, host, port) => new Promise((resolve) => {
+          const socket = net.connect(proxy.socket);
+          const [, name, password] = /^socks5h:\/\/([^:]+):([^@]+)@/.exec(who);
+          socket.on('error', () => {});
+          socket.on('connect', () => socket.write(Buffer.concat([
+            Buffer.from([5, 1, 2, 1, name.length]), Buffer.from(name), Buffer.from([password.length]), Buffer.from(password),
+            Buffer.from([5, 1, 0, 1, ...host.split('.').map(Number), port >> 8, port & 0xff]),
+          ])));
+          let seen = 0;
+          const wait = (data) => { seen += data.length; if (seen >= 14) { socket.removeListener('data', wait); resolve(socket); } };
+          socket.on('data', wait);
+        });
+        // The proxy is a socket that is a file, in a folder of its own that only this user
+        // can enter. It serves one step of a run at a time: a session, whose programs are
+        // given an address with a password in it, and send it as curl and git do.
+        assert(proxy.port === null && path.basename(proxy.socket) === 'proxy' && fs.statSync(proxy.socket).isSocket(), String(proxy.socket));
+        assert.strictEqual(fs.realpathSync(proxy.socket), proxy.socket, 'its path is the real one, which a sandbox\'s rule needs');
+        if (process.platform !== 'win32') assert.strictEqual(fs.statSync(path.dirname(proxy.socket)).mode & 0o077, 0, 'nobody else gets into its folder');
+        const step = proxy.session({ log: (line) => said.push(line) });
+        assert(step.url.startsWith('socks5h://lean-lens:') && step.url.endsWith(`@localhost${proxy.socket}`) && /:[A-Za-z0-9_-]{20,}@/.test(step.url), step.url);
+        const lastRefusal = () => said[said.length - 1] || '';
+        try {
+          // Without a session's password, nothing: not a tunnel, and not a word on why not.
+          assert.strictEqual(await ask(null, '127.0.0.1', echoPort), 'no way in', 'no password, no tunnel');
+          assert.strictEqual(await ask('socks5h://lean-lens:no@localhost/x', '127.0.0.1', echoPort), 'wrong password', 'nor with a wrong one');
+          assert.strictEqual(await ask(step.url.replace('lean-lens:', 'someone:'), '127.0.0.1', echoPort), 'wrong password', 'nor under another name');
+          assert.deepStrictEqual([said, step.refusals()], [[], []], 'and none of that counts as the step\'s');
+          assert(stale.length === 1 && /outside the step/.test(stale[0]), 'a password that is nobody\'s is noted, once');
+          // A connection that does not say what it wants is not kept.
+          const silent = Date.now();
+          assert.strictEqual(await ask('', '127.0.0.1', echoPort), '');
+          assert(Date.now() - silent < 3000, 'a silent connection is closed');
+          // Nor one that says it a byte at a time: the time it has runs from when it connected.
+          const slowOne = proxy.socket ? net.connect(proxy.socket) : net.connect(proxy.port, '127.0.0.1');
+          const dripBegan = Date.now();
+          // (A greeting that offers 255 ways to say who it is, none of them yet.)
+          let dripped = 0;
+          const dripTimer = setInterval(() => { if (!slowOne.destroyed) slowOne.write(Buffer.from([dripped++ === 0 ? 5 : dripped === 2 ? 255 : 0])); }, 100);
+          slowOne.on('error', () => {});
+          const heldFor = await Promise.race([new Promise((resolve) => slowOne.on('close', () => resolve(Date.now() - dripBegan))), new Promise((resolve) => setTimeout(() => resolve(null), 2500))]);
+          clearInterval(dripTimer);
+          slowOne.destroy();
+          assert(heldFor !== null && heldFor < 2000, `a connection that trickles its greeting is closed all the same (${heldFor})`);
+          assert.strictEqual(await ask(step.url, '127.0.0.1', 443), 'reply 2', 'this machine is refused');
+          assert.match(lastRefusal(), /to 127\.0\.0\.1:443, which was refused: 127\.0\.0\.1 is this machine/);
+          assert.strictEqual(await ask(step.url, v6(0, 0, 0, 0, 0, 0, 0, 1), 443), 'reply 2');
+          assert.strictEqual(await ask(step.url, v6(0, 0, 0, 0, 0, 0xffff, 0x7f00, 1), 443), 'reply 2');
+          assert.match(await ask(step.url, 'localhost', 443), /^reply [24]$/, 'and so is a name for it');
+          assert.strictEqual(await ask(step.url, 'outside.test', 443), 'reply 2', 'a name whose addresses are all near is refused');
+          assert.strictEqual(await ask(step.url, 'nowhere.test', 443), 'reply 4');
+          assert.strictEqual(await ask(step.url, 'example.com', 80), 'reply 2', 'only port 443');
+          assert.match(lastRefusal(), /to example\.com:80, which was refused: only port 443/);
+          assert.strictEqual(await ask(step.url, '127.0.0.2', echoPort), 'reply 2', 'the test\'s exemption is for its one target');
+          assert.strictEqual(await ask('GET / HTTP/1.1\r\nHost: example.com\r\n\r\n', '', 0), '', 'what is not SOCKS5 gets no answer');
+          assert(said.some((line) => /127\.0\.0\.1:443.*refused/.test(line)) && said.every((line) => !/[\x00-\x1f]/.test(line)), 'refusals are noted');
+          // The first few refusals are kept, for the helper to say why a fetch failed.
+          const kept = step.refusals();
+          assert(kept.length === 5 && kept[0].target === '127.0.0.1:443' && /this machine/.test(kept[0].why), JSON.stringify(kept));
+          assert.strictEqual(helper.fetchHint({}), '', 'no hint where the network was not limited');
+          // git's folder is read in the sandbox only when it is a developer tools folder.
+          for (const bin of ['/Applications/Xcode.app/Contents/Developer/usr/bin', '/Library/Developer/CommandLineTools/usr/bin']) assert.strictEqual(helper.developerToolsBin(bin), bin);
+          for (const bin of ['/usr/bin', '/usr/local/bin', '/', '', '/opt/homebrew/bin', '/Developer/usr/bin/..']) assert.strictEqual(helper.developerToolsBin(bin), '', bin);
+          // And its version says whether it can go through a proxy on a socket file.
+          for (const version of ['git version 2.47.0', 'git version 2.50.1 (Apple Git-155)', 'git version 2.54.0 (Apple Git-157)', 'git version 3.0.0']) assert.strictEqual(helper.gitTakesSocketProxy(version), true, version);
+          // So does curl's, which Mathlib's `cache` downloads with; and either being too old,
+          // or there being no git at all, decides how the proxy is reached and what is said.
+          for (const version of ['curl 7.84.0 (x86_64-apple-darwin22.0) libcurl/7.84.0', 'curl 8.7.1 (x86_64-apple-darwin25.0) libcurl/8.7.1 (SecureTransport)', 'curl 9.0.0']) assert.strictEqual(helper.curlTakesSocketProxy(version), true, version);
+          for (const version of ['curl 7.83.1 (x86_64-apple-darwin21.0)', 'curl 7.79.1', 'curl 6.99.0', '', 'libcurl 8.7.1', undefined]) assert.strictEqual(helper.curlTakesSocketProxy(version), false, String(version));
+          const NEW_GIT = 'git version 2.50.1 (Apple Git-155)';
+          const OLD_GIT = 'git version 2.39.5 (Apple Git-154)';
+          const OLD_CURL = 'curl 7.79.1 (x86_64-apple-darwin21.0) libcurl/7.79.1';
+          for (const portFallback of [false, true]) {
+            assert.deepStrictEqual(helper.fetchVia({ git: NEW_GIT, curl: 'curl 8.7.1 (x86_64-apple-darwin25.0)', portFallback }), { tcp: false, refused: false, tooOld: null, noGit: false }, 'new tools: the socket, whatever is asked');
+            assert.deepStrictEqual(helper.fetchVia({ git: null, curl: 'curl 8.7.1', portFallback }), { tcp: false, refused: false, tooOld: null, noGit: true }, 'no git: nothing is too old for the socket, and it is said');
+            assert.deepStrictEqual(helper.fetchVia({ git: NEW_GIT, curl: '', portFallback }), { tcp: false, refused: false, tooOld: null, noGit: false }, 'no curl: nothing of it to go wrong');
+          }
+          // A tool too old for the socket: the step that fetches is refused, unless a port
+          // was asked for (`--proxy-port-fallback`). No port is opened by default.
+          assert.deepStrictEqual(helper.fetchVia({ git: NEW_GIT, curl: OLD_CURL }), { tcp: false, refused: true, tooOld: 'curl 7.79.1', noGit: false }, 'an old curl: refused');
+          assert.deepStrictEqual(helper.fetchVia({ git: OLD_GIT, curl: 'curl 8.7.1' }), { tcp: false, refused: true, tooOld: OLD_GIT, noGit: false }, 'an old git: refused');
+          assert.deepStrictEqual(helper.fetchVia({ git: NEW_GIT, curl: OLD_CURL, portFallback: true }), { tcp: true, refused: false, tooOld: 'curl 7.79.1', noGit: false }, 'an old curl takes the port when asked to');
+          assert.deepStrictEqual(helper.fetchVia({ git: OLD_GIT, curl: 'curl 8.7.1', portFallback: true }), { tcp: true, refused: false, tooOld: OLD_GIT, noGit: false }, 'an old git too');
+          // What is said: which tool, which version, what updating it takes, and the option.
+          const gitRefusal = helper.socketRefusal(OLD_GIT);
+          assert(gitRefusal.includes(`This machine's ${OLD_GIT} cannot fetch`) && /git 2\.47/.test(gitRefusal) && /Xcode 26 or later/.test(gitRefusal) && /--proxy-port-fallback/.test(gitRefusal), gitRefusal);
+          const curlRefusal = helper.socketRefusal('curl 7.79.1');
+          assert(curlRefusal.includes("This machine's curl 7.79.1 cannot fetch") && /curl 7\.84/.test(curlRefusal) && /macOS 13 or later/.test(curlRefusal) && !/Xcode/.test(curlRefusal), curlRefusal);
+          // And when the helper starts: nothing with new tools, and otherwise which applies.
+          assert.strictEqual(helper.proxyNote(helper.fetchVia({ git: NEW_GIT, curl: 'curl 8.7.1' })), '');
+          assert.strictEqual(helper.proxyNote(helper.fetchVia({ git: NEW_GIT, curl: 'curl 8.7.1', portFallback: true })), '', 'the option changes nothing where it is not needed');
+          const refusedNote = helper.proxyNote(helper.fetchVia({ git: OLD_GIT, curl: 'curl 8.7.1' }));
+          assert(refusedNote.includes(OLD_GIT) && /dependencies are not fetched/.test(refusedNote) && /--proxy-port-fallback/.test(refusedNote) && !/fetched through a port of this machine \(/.test(refusedNote), refusedNote);
+          const portNote = helper.proxyNote(helper.fetchVia({ git: NEW_GIT, curl: OLD_CURL, portFallback: true }));
+          assert(portNote.includes('curl 7.79.1') && /fetched through a port of this machine \(--proxy-port-fallback\)/.test(portNote) && /macOS \(13 or later\)/.test(portNote), portNote);
+          assert.match(helper.fetchHint({ fetchLimited: true, refused: [], noGit: true, stderr: 'error: external command `git` exited with code 1' }), /No git was found in the developer tools/);
+          assert.strictEqual(helper.fetchHint({ fetchLimited: false, noGit: true }), '');
+          for (const version of ['git version 2.46.9', 'git version 2.39.5 (Apple Git-154)', 'git version 1.99.0', '', 'something else 2.50', undefined]) assert.strictEqual(helper.gitTakesSocketProxy(version), false, String(version));
+          assert.match(helper.fetchHint({ fetchLimited: true, refused: kept }), /refused: 127\.0\.0\.1:443 \(127\.0\.0\.1 is this machine \(loopback\)\); \[::1\]:443 .*If you trust this project's code, starting the helper with --no-sandbox fetches it all the same\.$/);
+          // A step that failed with nothing refused failed for a reason of its own: its error
+          // stands as it is, with no word about turning the sandbox off.
+          assert.strictEqual(helper.fetchHint({ fetchLimited: true, refused: [] }), '');
+          // A dependency over git:// or ssh never reaches the proxy: named by the output, it is said.
+          for (const said of ["fatal: unable to connect to github.com:\ngit://github.com/o/dep.git", 'cloning ssh://git@example.com/o/dep', "git@github.com:o/dep.git: Permission denied"]) {
+            const hint = helper.fetchHint({ fetchLimited: true, refused: [], stderr: said });
+            assert.match(hint, /over git:\/\/ or ssh\.$/, said);
+            assert(!hint.includes('--no-sandbox'), 'with nothing refused, no advice to turn the sandbox off');
+          }
+          assert.strictEqual(helper.fetchHint({ fetchLimited: true, refused: [], stderr: 'error: https://github.com/o/dep.git: build failed' }), '', 'an https URL alone is no hint');
+          assert.strictEqual(helper.fetchHint({ fetchLimited: false, refused: [], stderr: 'git://x/y' }), '', 'nor without a limited network');
+          assert(!helper.fetchHint({ fetchLimited: true, refused: [], stderr: 'git://secret-token@x/y' }).includes('secret'), 'the output itself is not repeated');
+          // Of a refused request, the host, the port and the reason are written down, and
+          // nothing else. A client says a host and a port to this proxy and no more (no URL,
+          // so no path and no query); a host that is not one is not written down at all.
+          // Both where it is written: the helper's log, and the error the extension shows.
+          {
+            const logged = [];
+            const secretive = proxy.session({ log: (line) => logged.push(line) });
+            assert.strictEqual(await ask(secretive.url, 'example.com', 80), 'reply 2');
+            assert.strictEqual(await ask(secretive.url, 'deploy:SYNTHETIC-SECRET-1@example.com', 443), 'reply 2');
+            assert.strictEqual(await ask(secretive.url, 'example.com/SYNTHETIC-SECRET-2?X-Amz-Signature=SYNTHETIC-SECRET-3', 443), 'reply 2');
+            assert.strictEqual(await ask(secretive.url, 'SYNTHETIC SECRET\x1b[31m', 443), 'reply 2');
+            assert.strictEqual(await ask(secretive.url, 'example.com', 8443), 'reply 2');
+            const shown = helper.fetchHint({ fetchLimited: true, refused: secretive.refusals() });
+            secretive.close();
+            assert.deepStrictEqual(secretive.refusals().map((entry) => entry.target), ['example.com:80', fetchProxy.UNREADABLE_TARGET, fetchProxy.UNREADABLE_TARGET, fetchProxy.UNREADABLE_TARGET, 'example.com:8443']);
+            assert.strictEqual(logged.length, 5);
+            assert(logged[0].includes('a connection to example.com:80, which was refused: only port 443 (https) is fetched'), logged[0]);
+            assert(shown.includes('refused: example.com:80 (only port 443 (https) is fetched); (a request that names no host and port) (not a host and a port).'), shown);
+            for (const text of [...logged, shown, JSON.stringify(secretive.refusals())]) assert(!/SYNTHETIC|deploy|Signature/.test(text), text);
+          }
+          for (const [asked, written] of [
+            ['github.com:443', 'github.com:443'], ['[2606:4700::1111]:443', '[2606:4700::1111]:443'],
+            ['http://example.com/a?b', fetchProxy.UNREADABLE_TARGET], ['u:p@example.com:443', fetchProxy.UNREADABLE_TARGET],
+            ['x'.repeat(300), fetchProxy.UNREADABLE_TARGET], [undefined, fetchProxy.UNREADABLE_TARGET],
+          ]) assert.strictEqual(fetchProxy.refusedTarget(asked), written, String(asked));
+          // A tunnel that is let through carries what is sent, both ways.
+          assert.strictEqual(await ask(step.url, '127.0.0.1', echoPort, 'ping'), 'reply 0 echo:ping');
+          assert.strictEqual(await ask(step.url, 'neighbour.test', 443), 'reply 2');
+          assert.match(lastRefusal(), /on a network this machine is on/, 'a neighbour with a public address is refused too');
+          // A name with several addresses: the next one when the first cannot be connected to,
+          // and an error only when none can.
+          assert.strictEqual(await ask(step.url, 'second.test', echoPort, 'pong'), 'reply 0 echo:pong');
+          assert.strictEqual(await ask(step.url, 'none.test', echoPort), 'reply 5');
+          // No more tunnels at once than the limit.
+          const held = await Promise.all([1, 2].map(() => hold(step.url, '127.0.0.1', echoPort)));
+          assert.strictEqual(await ask(step.url, '127.0.0.1', echoPort), 'reply 1', 'too many at once');
+          // Another step at the same time has its own password, its own count and its own list.
+          const next = proxy.session({ log: () => {} });
+          assert.strictEqual(await ask(next.url, '127.0.0.1', echoPort, 'peng'), 'reply 0 echo:peng');
+          assert.deepStrictEqual(next.refusals(), []);
+          const open = await hold(next.url, '127.0.0.1', echoPort);
+          // Ending a step ends the tunnels through it, and its password with it: the socket
+          // is still the proxy's, and a program the step left running gets nothing there.
+          const ended = Promise.all(held.map((socket) => new Promise((resolve) => { socket.on('close', resolve); })));
+          step.close();
+          await ended;
+          assert.strictEqual(await ask(step.url, '127.0.0.1', echoPort), 'wrong password', 'the password of a step that is over opens nothing');
+          assert(!open.destroyed, 'the other step\'s tunnel stays');
+          assert.strictEqual(await ask(next.url, '127.0.0.1', echoPort, 'pung'), 'reply 0 echo:pung', 'and the other step goes on, at the same socket');
+          // Stopping the proxy ends everything, and takes the socket and its folder away:
+          // nothing is left at the path that a sandbox's rule named.
+          const last = new Promise((resolve) => { open.on('close', resolve); });
+          proxy.close();
+          await last;
+          assert.strictEqual(await ask(next.url, '127.0.0.1', echoPort), '', 'nothing answers there afterwards');
+          assert(!fs.existsSync(path.dirname(proxy.socket)), 'and the socket is gone, with its folder');
+          // A path too long for a socket is said, and nothing is left behind.
+          const deep = path.join(root, 'd'.repeat(120));
+          fs.mkdirSync(deep);
+          await assert.rejects(fetchProxy.startFetchProxy({ folder: deep }), /socket is too long/);
+          assert.deepStrictEqual(fs.readdirSync(deep), []);
+
+          // For a git too old to go through a socket file, the same proxy on a port: on
+          // 127.0.0.1 and, with the same number, on ::1. (A sandbox's rule for a port is for
+          // that port on either, and whoever else listened there would be within reach.)
+          const onPort = await fetchProxy.startFetchProxy({ tcp: true, allowTarget: (host, port) => host === '127.0.0.1' && port === echoPort });
+          try {
+            const viaPort = onPort.session();
+            assert(onPort.socket === null && viaPort.url.endsWith(`@127.0.0.1:${onPort.port}`), viaPort.url);
+            assert.strictEqual(await ask(viaPort.url, '127.0.0.1', echoPort, 'pang', onPort), 'reply 0 echo:pang');
+            assert.strictEqual(await ask(null, '127.0.0.1', echoPort, null, onPort), 'no way in');
+            if (onPort.both) {
+              assert.strictEqual(await ask(viaPort.url, '127.0.0.1', 443, null, { port: onPort.port, host: '::1' }), 'reply 2', 'the proxy answers on ::1');
+              // A port that is taken on ::1 is not used: both or another one.
+              const squatter = net.createServer((socket) => socket.end('someone else'));
+              const taken = await new Promise((resolve, reject) => { squatter.on('error', reject); squatter.listen(0, '::1', () => resolve(squatter.address().port)); });
+              const other = await fetchProxy.startFetchProxy({ tcp: true, firstPort: taken });
+              try {
+                assert(other.both && other.port !== taken, 'another port when ::1 has that one taken');
+              } finally {
+                other.close();
+                squatter.close();
+              }
+            }
+            viaPort.close();
+            assert.strictEqual(await ask(viaPort.url, '127.0.0.1', echoPort, null, onPort), 'wrong password');
+          } finally {
+            onPort.close();
+          }
+        } finally {
+          proxy.close();
+          echo.close();
+        }
+      }
+      assert(!profile.includes('(deny file-read'), 'what may be read is named, so there is no list of what may not to keep up');
+      assert(new RegExp(`\\(allow file-read\\* file-map-executable [^\\n]*\\(subpath "/opt/lean"\\) \\(subpath "${copy}"\\)\\)`).test(profile), profile);
       assert(profile.includes(`(deny file-write* (subpath "${copy}/.git"))`), profile);
       assert(profile.indexOf('(deny file-write* (subpath') > profile.indexOf('(allow file-write*'), 'the guard comes after the allowance, so it wins');
       // The writable folder itself can't be moved or swapped for a link to another place, which
       // the helper would then open to the sandbox or run `git` in.
       assert(profile.includes(`(deny file-write* (literal "${copy}"))`), profile);
       assert(profile.indexOf(`(deny file-write* (literal "${copy}"))`) > profile.indexOf('(allow file-write*'));
-      assert(profile.includes('(literal "/Users/me/Library/Caches")'), 'folders above an allowed path can be looked through');
-      assert(!/\(allow file-read\*\s*\)/.test(helper.seatbeltProfile({})), 'no allowance without a path (it would allow everything)');
+      assert(/\(allow file-read-metadata [^\n]*\(literal "\/Users\/me\/Library\/Caches"\)/.test(profile), 'folders above an allowed path can be looked at (not listed)');
+      assert(!/\(allow file-read\S*( file-map-executable)?\s*\)/.test(helper.seatbeltProfile({})), 'no allowance without a path (it would allow everything)');
       assert(helper.seatbeltProfile({ readable: ['/a "b"'] }).includes('(subpath "/a \\"b\\"")'), 'paths are quoted');
-      if (process.platform === 'darwin' && fs.existsSync('/usr/bin/sandbox-exec')) {
+      if (sandboxCheck(process.platform === 'darwin' && fs.existsSync('/usr/bin/sandbox-exec'), 'the checks of the real macOS sandbox need macOS with /usr/bin/sandbox-exec', `this is ${process.platform}`)) {
         // The real thing, on files made for the purpose.
         const box = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'lean-lens-box-')));
         try {
@@ -1899,7 +2315,11 @@ console.log("22. Testing real Lean data (the local helper)...");
           fs.writeFileSync(path.join(box, 'out', 'b.txt'), 'outside');
           const confined = helper.seatbeltProfile({ writable: [path.join(box, 'in'), path.join(box, 'empty')], guarded: [path.join(box, 'in', '.git')] });
           const sb = (...command) => spawnSync('/usr/bin/sandbox-exec', ['-p', confined, ...command], { encoding: 'utf8' });
-          if (sb('/usr/bin/true').status === 0) { // (not when the tests themselves run in a sandbox)
+          // (It does not start when the tests themselves run in a sandbox, or when this system
+          // does not take the profile: then the helper would refuse to run anything, and nothing
+          // below can be checked.)
+          const starts = sb('/usr/bin/true');
+          if (sandboxCheck(starts.status === 0, 'the macOS sandbox did not start with the helper\'s profile, so what it enforces was not checked', `sandbox-exec exited with ${starts.status}${starts.stderr ? ` (${starts.stderr.trim().slice(0, 300)})` : ''}`)) {
             assert.strictEqual(sb('/bin/cat', path.join(box, 'in', 'a.txt')).stdout, 'inside');
             assert.notStrictEqual(sb('/bin/cat', path.join(box, 'out', 'b.txt')).status, 0, 'a file outside is not readable');
             assert.strictEqual(sb('/usr/bin/touch', path.join(box, 'in', 'new.txt')).status, 0);
@@ -1911,40 +2331,551 @@ console.log("22. Testing real Lean data (the local helper)...");
             assert.notStrictEqual(sb('/bin/mv', path.join(box, 'in'), path.join(box, 'empty', 'moved')).status, 0, 'nor moved away, .git and all');
             assert(fs.lstatSync(path.join(box, 'empty')).isDirectory() && fs.existsSync(path.join(box, 'in', '.git')));
             assert.strictEqual(sb('/usr/bin/touch', path.join(box, 'empty', 'x')).status, 0, 'writing inside it still works');
+
+            // The ways out of the sandbox that do not go through a file. Each is tried on
+            // something made here: an application, a process, a terminal.
+            const { spawn } = require('child_process');
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+            // An application it wrote itself, opened through LaunchServices, would run unconfined.
+            const app = path.join(box, 'in', 'Probe.app');
+            const marker = path.join(box, 'out', 'launched');
+            assert.strictEqual(sb('/bin/sh', '-c', `mkdir -p '${app}/Contents/MacOS' && printf '#!/bin/sh\\necho out > "${marker}"\\n' > '${app}/Contents/MacOS/Probe' && chmod +x '${app}/Contents/MacOS/Probe'`).status, 0);
+            const opened = sb('/usr/bin/open', '-g', app);
+            if (opened.status === 0) await sleep(3000); // (it was started: give it time to show)
+            assert(opened.status !== 0 && !fs.existsSync(marker), 'an application cannot be opened (LaunchServices)');
+            assert.notStrictEqual(sb('/usr/bin/pbpaste').status, 0, 'the pasteboard cannot be read');
+            // Another process of the user's: not stopped, and its environment not read.
+            const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { env: Object.assign({}, process.env, { LEAN_LENS_TEST_SECRET: 'hunter2' }), stdio: 'ignore' });
+            const terminal = spawn('/usr/bin/script', ['-q', '/dev/null', '/bin/sh', '-c', 'tty; sleep 60'], { stdio: ['ignore', 'pipe', 'ignore'] });
+            try {
+              let said = '';
+              terminal.stdout.on('data', (chunk) => { said += chunk; });
+              for (let i = 0; i < 40 && !/\/dev\/ttys\d+/.test(said); i++) await sleep(50);
+              sb('/bin/sh', '-c', `kill -TERM ${other.pid}`);
+              await sleep(200);
+              assert(other.exitCode === null && other.signalCode === null, 'a process outside the sandbox cannot be signalled');
+              assert.strictEqual(sb('/bin/sh', '-c', 'sleep 30 & kill -TERM $! && wait $!; test $? -gt 128').status, 0, 'its own processes can');
+              // (`sysctl` with `kern.procargs2`, which is how `ps` reads a process's environment.)
+              const readEnv = ['/usr/bin/perl', '-e', '$n = 1 << 20; $buf = "\\0" x $n; exit(syscall(202, pack("i3", 1, 49, $ARGV[0]), 3, $buf, pack("Q", $n), 0, 0) == 0 && $buf =~ /LEAN_LENS_TEST_SECRET=hunter2/ ? 0 : 1)', String(other.pid)];
+              if (sandboxCheck(spawnSync(readEnv[0], readEnv.slice(1)).status === 0, 'another process\'s environment could not be read even outside the sandbox, so that the sandbox refuses it was not checked')) {
+                assert.notStrictEqual(sb(...readEnv).status, 0, 'the environment of a process outside cannot be read');
+              }
+              // A terminal (one made here, by `script`): what is typed there is not read, and nothing is written to it.
+              const tty = (said.match(/\/dev\/ttys\d+/) || [])[0];
+              if (sandboxCheck(Boolean(tty) && spawnSync('/bin/sh', ['-c', `: < ${tty}`]).status === 0, 'no terminal could be made and opened outside the sandbox, so that the sandbox refuses one was not checked')) {
+                assert.notStrictEqual(sb('/bin/sh', '-c', `: < ${tty}`).status, 0, 'a terminal cannot be read');
+                assert.notStrictEqual(sb('/bin/sh', '-c', `: > ${tty}`).status, 0, 'nor written to');
+              }
+              assert.strictEqual(sb('/bin/sh', '-c', 'head -c 4 /dev/urandom > /dev/null').status, 0, 'the plain devices work');
+              // The network step: the proxy can be reached, and through it or past it no
+              // program on this machine can. (curl runs in another process each time: the
+              // servers answer from this one.) The proxy is a socket file, and the sandbox
+              // allows that file and no address: not a port of this machine, the proxy's or
+              // anyone's, and not another socket file.
+              const server = require('http').createServer((request, response) => response.end('local'));
+              await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+              const beside = require('http').createServer((request, response) => response.end('beside'));
+              const besidePath = path.join(box, 'in', 'beside.sock');
+              await new Promise((resolve) => beside.listen(besidePath, resolve));
+              const refusals = [];
+              const noted = [];
+              const proxy = await fetchProxy.startFetchProxy({ log: (line) => noted.push(line) });
+              const step = proxy.session({ log: (line) => refusals.push(line) });
+              try {
+                const local = `http://127.0.0.1:${server.address().port}/`;
+                const online = helper.seatbeltProfile({ proxySocket: proxy.socket, writable: [path.join(box, 'in')] });
+                const curl = (confined, ...args) => new Promise((resolve) => {
+                  let out = '';
+                  const command = ['/usr/bin/curl', '-s', '-m', '5', '-o', '/dev/null', '-w', '%{http_code}', ...args];
+                  const child = confined ? spawn('/usr/bin/sandbox-exec', ['-p', confined, ...command]) : spawn(command[0], command.slice(1));
+                  child.stdout.on('data', (data) => { out += data; });
+                  child.on('close', (code) => resolve({ code, out }));
+                  child.on('error', () => resolve({ code: -1, out }));
+                });
+                // (curl's 97: the proxy was reached and would not make the connection. 7: nothing could be reached.)
+                const PROXY_SAID_NO = 97;
+                const NOTHING_THERE = 7;
+                if (sandboxCheck((await curl(null, '--noproxy', '*', local)).out.startsWith('200') && (await curl(null, '--noproxy', '*', '--unix-socket', besidePath, 'http://x/')).out.startsWith('200'),
+                  'curl could not reach a server on this machine even outside the sandbox, so what the sandbox and the proxy refuse was not checked')) {
+                  assert.strictEqual((await curl(online, '--noproxy', '*', local)).code, NOTHING_THERE, 'a server on this machine cannot be reached directly');
+                  assert.strictEqual((await curl(online, '--noproxy', '*', '--unix-socket', besidePath, 'http://x/')).code, NOTHING_THERE, 'nor through another socket file, though it is in a folder the code may write in');
+                  assert.strictEqual((await curl(confined, '-x', step.url, local)).code, NOTHING_THERE, 'the proxy cannot be reached outside the network step');
+                  // Through the proxy: it is reached, and it refuses.
+                  assert.strictEqual((await curl(online, '-x', step.url, local)).code, PROXY_SAID_NO, 'nor through the proxy, as plain http');
+                  assert.strictEqual((await curl(online, '-x', step.url, 'https://127.0.0.1/')).code, PROXY_SAID_NO, 'nor on port 443');
+                  assert.strictEqual((await curl(online, '-x', step.url, `https://127.0.0.1:${server.address().port}/`)).code, PROXY_SAID_NO, 'nor on its own port');
+                  assert(refusals.length === 3 && refusals.every((line) => /which was refused/.test(line)), `the proxy was what refused: ${refusals.join(' | ')}`);
+                  // When the step is over the sandbox still lets its programs reach the
+                  // socket. The proxy is what is there, and it has nothing for them any more.
+                  step.close();
+                  assert.strictEqual((await curl(online, '-x', step.url, 'https://127.0.0.1/')).code, PROXY_SAID_NO, 'after the step, its password opens nothing');
+                  assert(refusals.length === 3 && noted.some((line) => /outside the step/.test(line)), 'which is noted, and not as the step\'s');
+                  // And when the helper has stopped there is nothing a program it left could
+                  // reach: the socket is gone, and no port of this machine was ever allowed.
+                  proxy.close();
+                  assert.strictEqual((await curl(online, '-x', step.url, 'https://127.0.0.1/')).code, NOTHING_THERE, 'after the proxy has stopped, nothing is there');
+                  assert.strictEqual((await curl(online, '--noproxy', '*', local)).code, NOTHING_THERE);
+                }
+                // The same on a port, for a git too old for the socket: that one port, and
+                // on it the proxy.
+                const onPort = await fetchProxy.startFetchProxy({ tcp: true });
+                try {
+                  const viaPort = onPort.session();
+                  const ported = helper.seatbeltProfile({ proxyPort: onPort.port, writable: [path.join(box, 'in')] });
+                  if (sandboxCheck((await curl(null, '--noproxy', '*', local)).out.startsWith('200'), 'curl could not reach a server on this machine even outside the sandbox, so the sandbox with the proxy on a port was not checked')) {
+                    assert.strictEqual((await curl(ported, '--noproxy', '*', local)).code, NOTHING_THERE, 'with the proxy on a port, another port cannot be reached');
+                    assert.strictEqual((await curl(ported, '-x', viaPort.url, 'https://127.0.0.1/')).code, PROXY_SAID_NO, 'and the proxy refuses as it does');
+                    assert.strictEqual((await curl(online, '-x', viaPort.url, 'https://127.0.0.1/')).code, NOTHING_THERE, 'which the sandbox for the socket does not let reach');
+                  }
+                } finally {
+                  onPort.close();
+                }
+              } finally {
+                proxy.close();
+                server.close();
+                beside.close();
+              }
+              // The network is a step's for as long as its command runs, as the helper runs
+              // one. The command here opens a tunnel and exits, leaving a program behind that
+              // has left its process group, holds the tunnel, and holds the command's output
+              // open for some seconds more. (It ends by itself: `alarm`.) When the helper goes
+              // on, the tunnel is cut, and what that program asks of the proxy next is refused.
+              // And once the helper has stopped, there is nothing left for it to connect to.
+              const life = path.join(box, 'life');
+              fs.mkdirSync(life);
+              const cuts = [];
+              const far = require('net').createServer((socket) => {
+                socket.on('error', () => {});
+                socket.on('close', () => cuts.push(Date.now()));
+                socket.write('hello');
+              });
+              await new Promise((resolve) => far.listen(0, '127.0.0.1', resolve));
+              const farPort = far.address().port;
+              fs.writeFileSync(path.join(life, 'left.pl'), [
+                'use POSIX; use IO::Socket::UNIX; use Time::HiRes qw(time);',
+                'my ($host, $port, $dir) = @ARGV;',
+                'my ($name, $password, $path) = $ENV{ALL_PROXY} =~ m{^socks5h://([^:]+):([^\\@]+)\\@localhost(/.+)$} or die "no proxy";',
+                // (SOCKS5: the ways to say who it is, its name and password, where it wants to go.)
+                'my $ask = "\\x05\\x01\\x02\\x01" . chr(length $name) . $name . chr(length $password) . $password . "\\x05\\x01\\x00\\x01" . pack("C4n", split(/\\./, $host), $port);',
+                'my $open = sub { my $s = IO::Socket::UNIX->new(Peer => $path) or return undef; syswrite($s, $ask); $s };',
+                'my $note = sub { open(my $f, ">", "$dir/$_[0]") or die; print $f $_[1]; close($f); rename("$dir/$_[0]", "$dir/$_[0].done") };',
+                // (What it did and when, for the test to say should it not get as far as expected.)
+                'my $trace = sub { open(my $f, ">>", "$dir/trace") or return; printf $f "%.3f %d %s\\n", time, $$, $_[0]; close($f) };',
+                'my $s = $open->() or die "no way to the proxy"; my $got = "";',
+                'while ($got !~ /hello/) { sysread($s, my $more, 4096) or die "no tunnel: " . unpack("H*", $got); $got .= $more }',
+                'print "tunnel open\\n";',
+                // (The command exits once the program it leaves has a session of its own, and
+                // not before: until then that program is in the command's process group, which
+                // the helper stops the moment the command exits.)
+                'pipe(my $told, my $tell) or die "no pipe";',
+                'if (fork) { close($tell); sysread($told, my $ready, 1); exit 0 }',
+                'close($told); my $session = POSIX::setsid(); close($tell); alarm 25; $trace->("left the group: session " . ($session // "none ($!)"));',
+                '$SIG{PIPE} = "IGNORE";',
+                'my $n = sysread($s, my $rest, 4096); $trace->("the tunnel ended: " . ($n // "error ($!)"));',
+                '$note->("cut", defined $n ? "end:$n" : "reset");',
+                'my $t = $open->(); $trace->("asked again: " . ($t ? "connected" : "no connection ($!)")); $t or die "the proxy is gone too early";',
+                'my $answer = ""; while (sysread($t, my $more, 4096)) { $answer .= $more } $trace->("answered: " . unpack("H*", $answer));',
+                '$note->("again", unpack("H*", $answer));',
+                'for (1 .. 200) { last if -e "$dir/stopped"; select(undef, undef, undef, 0.1) }',
+                '$note->("after", $open->() ? "the proxy" : "nothing");',
+                'print "late\\n";',
+              ].join('\n'));
+              const lines = [];
+              const hl = helper.createHelper({
+                cacheDir: path.join(root, 'cache-life'), log: (line) => lines.push(line),
+                // (With tools too old for the socket, the port, as before: what is tried here
+                // is the same.)
+                proxyPortFallback: true,
+                proxyAllowTarget: (host, port) => host === '127.0.0.1' && port === farPort,
+              });
+              try {
+                assert.strictEqual(await hl.sandbox(), 'seatbelt');
+                const began = Date.now();
+                const result = await hl.untrusted('/usr/bin/perl', [path.join(life, 'left.pl'), '127.0.0.1', String(farPort), life], {
+                  cwd: life, scratch: path.join(box, 'scratch'), network: true, writable: [life], drainMs: 300,
+                });
+                const resumed = Date.now();
+                assert.strictEqual(result.code, 0, result.stderr);
+                assert.strictEqual(result.stdout, 'tunnel open\n', 'the command made its connection, and what it wrote is kept');
+                assert(resumed - began < 3000, `the helper goes on when the command exits, not when its output is let go of (${resumed - began} ms)`);
+                assert(cuts.length === 1 && cuts[0] <= resumed, 'and by then the tunnel is cut');
+                // What the program left behind found out: its tunnel ended, and a new one is
+                // refused, with the password that opened the first.
+                for (let i = 0; i < 100 && !fs.existsSync(path.join(life, 'again.done')); i++) await sleep(50);
+                // (Should it not have got that far: what it did, by its own account, and whether it is still there.)
+                const account = () => `at ${(Date.now() / 1000).toFixed(3)}, having gone on at ${(resumed / 1000).toFixed(3)}: files ${fs.readdirSync(life).join(' ')}; its account: ${fs.existsSync(path.join(life, 'trace')) ? fs.readFileSync(path.join(life, 'trace'), 'utf8').trim().split('\n').join(' | ') : 'none'}; running: ${spawnSync('/bin/ps', ['-axo', 'pid,pgid,stat,etime,command'], { encoding: 'utf8' }).stdout.split('\n').filter((line) => line.includes(path.join(life, 'left.pl'))).join(' | ') || 'no'}`;
+                assert(fs.existsSync(path.join(life, 'cut.done')) && fs.existsSync(path.join(life, 'again.done')), `the program left running did not get as far as asking the proxy again within five seconds (${account()})`);
+                assert.match(fs.readFileSync(path.join(life, 'cut.done'), 'utf8'), /^(end:0|reset)$/, 'the program left running lost its connection');
+                // (`0502`: a password is wanted. `0101`: not that one.)
+                assert.strictEqual(fs.readFileSync(path.join(life, 'again.done'), 'utf8'), '05020101', 'and gets no other');
+                assert(lines.some((line) => /outside the step/.test(line)), 'which the helper notes');
+                // What a step asked for and was refused, as the helper's log and the error for
+                // the extension have it: where, and why, and none of the rest.
+                lines.length = 0;
+                const refusedStep = await hl.untrusted('/usr/bin/curl', ['-sS', '-m', '5', '-f', 'http://deploy:SYNTHETIC-SECRET-8@example.com/x?token=SYNTHETIC-SECRET-9'], {
+                  cwd: life, scratch: path.join(box, 'scratch'), network: true, writable: [life],
+                });
+                assert.notStrictEqual(refusedStep.code, 0);
+                const hint = helper.fetchHint(refusedStep);
+                assert(hint.includes('refused: example.com:80 (only port 443 (https) is fetched).') && lines.some((line) => line.includes('a connection to example.com:80, which was refused')), `${hint}\n${lines.join('\n')}`);
+                assert(!/SYNTHETIC|deploy|token/.test(hint + lines.join('\n')), `${hint}\n${lines.join('\n')}`);
+                // A step that takes longer than it may is stopped, and its network with it.
+                const slow = await hl.untrusted('/bin/sh', ['-c', 'sleep 30'], { cwd: life, scratch: path.join(box, 'scratch'), network: true, writable: [life], timeoutMs: 400 });
+                assert(slow.timedOut === true && slow.fetchLimited === true, JSON.stringify(slow));
+                // A step without the network is no different in what it leaves running: that is
+                // stopped with it (it could otherwise go on in the copy while later steps run).
+                const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+                const stays = Number((await hl.untrusted('/bin/sh', ['-c', 'sleep 60 > /dev/null 2>&1 & echo $!'], { cwd: life, scratch: path.join(box, 'scratch'), writable: [life] })).stdout);
+                try {
+                  assert(stays > 0, 'the step ran, and said what it left');
+                  for (let i = 0; i < 40 && alive(stays); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+                  assert(!alive(stays), 'a program left running by a step without the network is stopped with it');
+                } finally {
+                  if (stays > 0) { try { process.kill(stays, 'SIGKILL'); } catch { /* stopped, as it should be */ } }
+                }
+                // With a git too old for the socket, the helper's steps go through the proxy
+                // on a port (`proxyTcp` asks for that here, whatever git there is).
+                const onPortLines = [];
+                const hp = helper.createHelper({ cacheDir: path.join(root, 'cache-life-port'), log: (line) => onPortLines.push(line), proxyTcp: true, proxyPortFallback: true });
+                try {
+                  const viaPort = await hp.untrusted('/usr/bin/curl', ['-sS', '-m', '5', '-f', 'https://127.0.0.1/'], { cwd: life, scratch: path.join(box, 'scratch-port'), network: true, writable: [life] });
+                  assert(viaPort.code === 97 && helper.fetchHint(viaPort).includes('refused: 127.0.0.1:443 (127.0.0.1 is this machine (loopback)).'), `${viaPort.code} ${viaPort.stderr} ${helper.fetchHint(viaPort)}`);
+                } finally {
+                  hp.shutdown();
+                }
+                // The helper stops, and the program it could not find is still there. What
+                // its sandbox lets it connect to is a path where nothing is any more.
+                assert(!fs.existsSync(path.join(life, 'after.done')), 'the program left running is still running');
+                hl.shutdown();
+                fs.writeFileSync(path.join(life, 'stopped'), '');
+                for (let i = 0; i < 100 && !fs.existsSync(path.join(life, 'after.done')); i++) await sleep(50);
+                assert.strictEqual(fs.readFileSync(path.join(life, 'after.done'), 'utf8'), 'nothing', 'after the helper has stopped, the program left running reaches nothing');
+              } finally {
+                hl.shutdown();
+                far.close();
+              }
+            } finally {
+              other.kill('SIGKILL');
+              terminal.kill('SIGKILL');
+            }
           }
         } finally {
           fs.rmSync(box, { recursive: true, force: true });
         }
       }
 
+      // What is the user's is not read wherever it is kept, not only in the home and temporary
+      // folders: a checkout or settings under `/opt`, `/usr/local` or another folder of the
+      // machine are as private. Tried on notes made for the purpose in the two folders outside
+      // those that anyone may write to, `/Library/Caches` and `/Users/Shared`. (A note says
+      // nothing, and goes again.)
+      // (Each way this can come to nothing is said, or is a failure where the sandbox is
+      // required: see `sandboxCheck`. Not being on macOS was said above.)
+      const shared = [];
+      if (process.platform === 'darwin' && fs.existsSync('/usr/bin/sandbox-exec')) {
+        for (const place of ['/Library/Caches', '/Users/Shared']) {
+          try { shared.push(fs.mkdtempSync(path.join(place, 'lean-lens-test-'))); } catch { /* not on this machine */ }
+        }
+        sandboxCheck(shared.length > 0, 'no note could be made in /Library/Caches or /Users/Shared, so that the macOS sandbox keeps files outside the home folder unread was not checked');
+      }
+      if (shared.length) {
+        const reads = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'lean-lens-reads-')));
+        const pathBefore = process.env.PATH;
+        try {
+          const notes = shared.map((dir) => path.join(dir, 'note.txt'));
+          for (const note of notes) {
+            fs.writeFileSync(note, 'lean-lens-test-note\n');
+            assert.strictEqual(spawnSync('/bin/cat', [note], { encoding: 'utf8' }).stdout, 'lean-lens-test-note\n', 'outside the sandbox it is read');
+          }
+          const told = (text) => text.includes('lean-lens-test-note') || text.includes('note.txt') || shared.some((dir) => text.includes(path.basename(dir)));
+          // The profile itself, as the main steps get it and as the step that fetches does.
+          const job = path.join(reads, 'job');
+          fs.mkdirSync(job);
+          fs.writeFileSync(path.join(job, 'own.txt'), 'own');
+          notes.forEach((note, index) => fs.symlinkSync(note, path.join(job, `link-${index}`)));
+          let confines = false;
+          for (const [step, profile] of [['main', helper.seatbeltProfile({ writable: [job] })], ['fetching', helper.seatbeltProfile({ writable: [job], proxySocket: '/private/tmp/lean-lens-none/proxy' })]]) {
+            const sb = (...command) => spawnSync('/usr/bin/sandbox-exec', ['-p', profile, ...command], { cwd: job, encoding: 'utf8' });
+            // (It does not start when the tests themselves run in a sandbox.)
+            const starts = sb('/usr/bin/true');
+            if (!sandboxCheck(starts.status === 0, `the macOS sandbox did not start with the profile of the ${step} step, so that it keeps files outside the home folder unread was not checked`, `sandbox-exec exited with ${starts.status}`)) continue;
+            confines = true;
+            assert.strictEqual(sb('/bin/cat', path.join(job, 'own.txt')).stdout, 'own', `${step}: its own files are read`);
+            assert.strictEqual(sb('/bin/sh', '-c', 'date > /dev/null && head -c 1 /private/etc/ssl/cert.pem > /dev/null').status, 0, `${step}: the system's files too`);
+            // Of `/private/etc/ssl`, those two files and no other, nor a list of what is there.
+            assert.strictEqual(sb('/bin/sh', '-c', 'head -c 1 /private/etc/ssl/openssl.cnf > /dev/null').status, 0, `${step}: OpenSSL's settings`);
+            assert.notStrictEqual(sb('/bin/ls', '/private/etc/ssl').status, 0, `${step}: /private/etc/ssl is not listed`);
+            if (fs.existsSync('/private/etc/ssl/x509v3.cnf')) assert.notStrictEqual(sb('/bin/cat', '/private/etc/ssl/x509v3.cnf').status, 0, `${step}: nor another file there read`);
+            // A note: by its name, by the name the disk has for it, through a link, and by `..`.
+            for (const [index, note] of notes.entries()) {
+              for (const target of [note, `/System/Volumes/Data${note}`, path.join(job, `link-${index}`), `/usr/bin/../..${note}`]) {
+                const read = sb('/bin/cat', target);
+                assert(read.status !== 0 && !told(read.stdout), `${step}: ${target} is not read`);
+              }
+              const dir = path.dirname(note);
+              for (const folder of [dir, `/System/Volumes/Data${dir}`, path.dirname(dir), '/System/Volumes/Data']) {
+                const listed = sb('/bin/ls', '-a', folder);
+                assert(listed.status !== 0 && !told(listed.stdout), `${step}: ${folder} is not listed`);
+              }
+              assert.notStrictEqual(sb('/usr/bin/stat', note).status, 0, `${step}: nor is the note seen to be there`);
+              assert.notStrictEqual(sb('/bin/cp', note, path.join(job, 'copied')).status, 0, `${step}: nor copied`);
+            }
+            // The folders where such things are kept, on a machine that has them.
+            for (const dir of ['/opt', '/opt/homebrew', '/usr/local', '/usr/local/bin', '/Applications', '/Library', '/Library/Preferences', '/private/etc', '/private/var', '/Users', '/Volumes', os.homedir()].filter((dir) => fs.existsSync(dir))) {
+              assert.notStrictEqual(sb('/bin/ls', dir).status, 0, `${step}: ${dir} is not listed`);
+            }
+          }
+          // And through the helper: a whole run, with a `lake` that tries to read the note and
+          // writes down how that went, at each step it is called for. (No Lean is needed: the
+          // steps only have to run. `elan`, asked where `lake` is, names this one.)
+          if (confines && sandboxCheck(spawnSync('git', ['--version']).status === 0, 'git is missing, so a whole run of the helper that tries to read files outside the home folder was not checked')) {
+            const git = (cwd, ...args) => {
+              const result = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main', ...args], { cwd, encoding: 'utf8' });
+              assert.strictEqual(result.status, 0, result.stderr);
+              return result.stdout.trim();
+            };
+            const script = (file, lines) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `#!/bin/sh\n${lines.join('\n')}\n`, { mode: 0o755 }); };
+            const lake = path.join(reads, 'toolchain', 'bin', 'lake');
+            // (A Lean installation has its `lib/lean` beside `bin`; the helper takes no other.)
+            fs.mkdirSync(path.join(reads, 'toolchain', 'lib', 'lean'), { recursive: true });
+            script(lake, [
+              'if [ -n "$HTTPS_PROXY" ]; then step=fetching; else step=main; fi',
+              `{ cat lean-toolchain; echo "own:$?"; for dir in ${shared.map((dir) => `'${dir}'`).join(' ')}; do`,
+              '  cat "$dir/note.txt"; echo "cat:$?"; cat "/System/Volumes/Data$dir/note.txt"; echo "disk:$?"; ls -a "$dir"; echo "ls:$?"; ls -a "$(dirname "$dir")"; echo "above:$?"',
+              'done; } > "probe-$step.txt" 2>/dev/null',
+              'case "$1 $2" in',
+              '  "build subverso-extract-mod") mkdir -p .lake/build/bin && echo "#!/bin/sh" > .lake/build/bin/subverso-extract-mod;;',
+              '  "env true"|"env printenv") ;;',
+              '  *) exit 1;;', // (elaborating: there is no Lean)
+              'esac',
+            ]);
+            script(path.join(reads, 'bin', 'elan'), ['case "$1 $2" in', '  "toolchain list") echo probe-toolchain;;', `  "which lake") echo '${lake}';;`, '  *) exit 1;;', 'esac']);
+            const origin = path.join(reads, 'origin');
+            fs.mkdirSync(origin);
+            git(origin, 'init', '--quiet');
+            fs.writeFileSync(path.join(origin, 'lakefile.toml'), 'name = "probe"\n');
+            fs.writeFileSync(path.join(origin, 'lean-toolchain'), 'probe-toolchain\n');
+            fs.writeFileSync(path.join(origin, 'A.lean'), 'def a := 1\n');
+            git(origin, 'add', '.');
+            git(origin, 'commit', '--quiet', '-m', 'one');
+            const commit = git(origin, 'rev-parse', 'HEAD');
+            fs.mkdirSync(path.join(reads, 'remotes', 'o'), { recursive: true });
+            git(reads, 'clone', '--quiet', '--bare', origin, path.join(reads, 'remotes', 'o', 'probe.git'));
+            const cache = path.join(reads, 'cache');
+            process.env.PATH = `${path.join(reads, 'bin')}${path.delimiter}${pathBefore}`;
+            // (The extractor's source is cloned from this same repository: any one will do.)
+            const hp = helper.createHelper({ cacheDir: cache, cloneBase: pathToFileURL(path.join(reads, 'remotes')).href, subverso: origin, subversoRev: commit, keepBuilds: true, log: () => {} });
+            try {
+              assert.strictEqual(await hp.sandbox(), 'seatbelt');
+              hp.allow('o/probe');
+              hp.start({ repo: 'o/probe', sha: commit, pr: null, paths: ['A.lean'] });
+              while (hp.status('o/probe', commit).state === 'pending') await tick(20);
+              await hp.idle();
+              assert.strictEqual(hp.fileState('o/probe', commit, 'A.lean').error.split(':')[0], 'Lean could not process the file', 'the run went through every step');
+              const copies = path.join(cache, 'repos', 'o', 'probe');
+              const copy = path.join(copies, fs.readdirSync(copies)[0]);
+              for (const step of ['fetching', 'main']) {
+                const found = fs.readFileSync(path.join(copy, `probe-${step}.txt`), 'utf8');
+                assert(found.startsWith('probe-toolchain\nown:0\n'), `${step}: the project's own files are read: ${found}`);
+                assert(!told(found), `${step}: no note is read or listed: ${found}`);
+                assert(new RegExp(`^probe-toolchain\\nown:0\\n(cat:[1-9]\\d*\\ndisk:[1-9]\\d*\\nls:[1-9]\\d*\\nabove:[1-9]\\d*\\n){${shared.length}}$`).test(found), `${step}: each try was refused: ${found}`);
+              }
+            } finally {
+              hp.shutdown();
+            }
+          }
+        } finally {
+          process.env.PATH = pathBefore;
+          for (const dir of shared) fs.rmSync(dir, { recursive: true, force: true });
+          fs.rmSync(reads, { recursive: true, force: true });
+        }
+      }
+
       const h = helper.createHelper({ cacheDir: path.join(root, 'cache'), log: () => {} });
       assert(['seatbelt', 'bwrap', 'none'].includes(await h.sandbox()), 'the sandbox is on wherever the system has one');
+      // The helper's own check, which decides whether it runs anything: where the sandbox is
+      // required, it has to find the one this system should have.
+      const expected = { darwin: 'seatbelt', linux: 'bwrap' }[process.platform];
+      sandboxCheck((await h.sandbox()) === expected, `the helper found no working sandbox on this system (it would refuse every run)`, `its check answered ${await h.sandbox()}, not ${expected || 'a sandbox: there is none for this system'}`);
       assert.strictEqual(await helper.createHelper({ cacheDir: path.join(root, 'cache'), log: () => {}, sandbox: false }).sandbox(), 'off');
       const sha = '1adf3d0cad950f5a9059596b4df342c38aae8353';
       const ask = (method, url, body) => { const r = h.handle(method, url, body); return { status: r.status, body: JSON.parse(r.body) }; };
       assert(h.config.token.length >= 20, 'a token is made on first run');
       assert.strictEqual(helper.createHelper({ cacheDir: path.join(root, 'cache'), log: () => {} }).config.token, h.config.token, 'and kept');
+      // The settings are shared by every helper and command on a cache folder, and each change
+      // is made to the file as it is then (see also test/settings_scenarios.mjs). A helper
+      // serving the extension has a repository linked; a command run beside it restricts the
+      // link to its commits (`--commits-only --link`) and ends. The helper then allows another
+      // repository: the restriction stays, for the next helper started too. And the helper,
+      // which read the settings before the command ran, reads the link again for each run.
+      {
+        const sharedCache = path.join(root, 'cache-shared');
+        const checkout = path.join(root, 'checkout-shared');
+        fs.mkdirSync(path.join(checkout, '.git'), { recursive: true });
+        const onDisk = () => JSON.parse(fs.readFileSync(path.join(sharedCache, 'config.json'), 'utf8'));
+        const serving = helper.createHelper({ cacheDir: sharedCache, log: () => {}, sandbox: false });
+        serving.link('o/linked', checkout);
+        assert.deepStrictEqual(onDisk().links, { 'o/linked': { path: checkout, mode: 'builds' } }, 'a link is one record: the checkout and the mode');
+        const oneOff = helper.createHelper({ cacheDir: sharedCache, log: () => {}, sandbox: false, linkedBuilds: false });
+        oneOff.link('o/linked', checkout);
+        oneOff.shutdown();
+        assert.deepStrictEqual(onDisk().links['o/linked'], { path: checkout, mode: 'commits-only' });
+        serving.allow('o/other');
+        assert.deepStrictEqual(onDisk().links['o/linked'], { path: checkout, mode: 'commits-only' }, 'allowing another repository keeps the restriction');
+        assert.deepStrictEqual(onDisk().allow, ['o/other']);
+        const next = helper.createHelper({ cacheDir: sharedCache, log: () => {}, sandbox: false });
+        assert.deepStrictEqual(next.config.links['o/linked'].mode, 'commits-only', 'and a helper started next reads it');
+        assert.strictEqual(next.sharesBuilds('o/linked'), false);
+        assert.deepStrictEqual(next.currentLink('o/linked'), { path: checkout, mode: 'commits-only' });
+        // The running helper, without writing anything in between: lifted, then restricted again.
+        next.link('o/linked', checkout);
+        assert.strictEqual(serving.sharesBuilds('o/linked'), true, 'lifted by linking again without --commits-only');
+        helper.createHelper({ cacheDir: sharedCache, log: () => {}, sandbox: false, linkedBuilds: false }).shutdown();
+        assert.strictEqual(serving.sharesBuilds('o/linked'), false, 'restricted by a start with --commits-only');
+        next.shutdown();
+        // The same holds for every setting: each change is made to what the file has then, and
+        // nothing else of it is touched. (Here a remembered codespace and a set-aside one, as
+        // `codespaces --delete` and a run would change them.)
+        serving.updateConfig((settings) => {
+          settings.codespaces = { 'o/a': { name: 'a-1', token: 't', confined: true }, 'o/b': { name: 'b-1', token: 't', confined: true } };
+          settings.retired = [{ name: 'old-1', repo: 'o/a' }];
+        });
+        serving.allow('o/third');
+        const command = helper.createHelper({ cacheDir: sharedCache, log: () => {}, sandbox: false });
+        command.updateConfig((settings) => {
+          delete settings.codespaces['o/a'];
+          settings.retired = [];
+          settings.toolchains.push('leanprover/lean4:v4.0.0');
+        });
+        serving.updateConfig((settings) => { settings.codespaces['o/c'] = { name: 'c-1', token: 't', confined: true }; });
+        serving.allow('o/fourth');
+        command.allow('o/fifth');
+        const settled = onDisk();
+        assert.deepStrictEqual(Object.keys(settled.codespaces).sort(), ['o/b', 'o/c'], JSON.stringify(settled.codespaces));
+        assert.deepStrictEqual(settled.retired, []);
+        assert.deepStrictEqual(settled.toolchains, ['leanprover/lean4:v4.0.0']);
+        assert.deepStrictEqual(settled.allow, ['o/other', 'o/third', 'o/fourth', 'o/fifth']);
+        assert.deepStrictEqual(settled.links['o/linked'].mode, 'commits-only');
+        assert.strictEqual(settled.token, serving.config.token, 'one token for all of them');
+        assert.deepStrictEqual(Object.keys(command.config.codespaces).sort(), ['o/b', 'o/c'], 'and each holds what the others wrote, once it has written');
+        assert.throws(() => serving.updateConfig((settings) => { settings.allow.push('o/never'); throw new Error('changed its mind'); }), /changed its mind/);
+        assert(!onDisk().allow.includes('o/never') && !serving.config.allow.includes('o/never'), 'a change that fails midway is not made');
+        serving.shutdown();
+        command.shutdown();
+        // Settings written by an earlier version (`links` a map of paths, `commitsOnly` beside
+        // it) are read as they were meant, and written in the one form at the next change.
+        const oldForm = path.join(root, 'cache-old-form');
+        fs.mkdirSync(oldForm);
+        fs.writeFileSync(path.join(oldForm, 'config.json'), JSON.stringify({ token: 'a-token-of-twenty-characters', allow: [], links: { 'o/a': checkout, 'o/b': checkout }, commitsOnly: ['o/b'] }));
+        const reader = helper.createHelper({ cacheDir: oldForm, log: () => {}, sandbox: false });
+        assert.deepStrictEqual([reader.sharesBuilds('o/a'), reader.sharesBuilds('o/b')], [true, false]);
+        const rewritten = JSON.parse(fs.readFileSync(path.join(oldForm, 'config.json'), 'utf8'));
+        assert.deepStrictEqual(rewritten.links, { 'o/a': { path: checkout, mode: 'builds' }, 'o/b': { path: checkout, mode: 'commits-only' } });
+        assert(!('commitsOnly' in rewritten) && rewritten.token === 'a-token-of-twenty-characters');
+        reader.shutdown();
+        // A lock whose owner has ended does not hold anything up (one whose owner lives does: see
+        // test/settings_scenarios.mjs); and no write leaves anything beside the settings.
+        const lock = path.join(sharedCache, 'config.json.lock');
+        fs.writeFileSync(lock, `${spawnSync(process.execPath, ['-e', '']).pid} left`);
+        helper.createHelper({ cacheDir: sharedCache, log: () => {}, sandbox: false }).allow('o/after-dead');
+        fs.writeFileSync(lock, JSON.stringify({ pid: spawnSync(process.execPath, ['-e', '']).pid, owner: 'gone' }));
+        helper.createHelper({ cacheDir: sharedCache, log: () => {}, sandbox: false }).allow('o/after-gone');
+        assert.deepStrictEqual(onDisk().allow.slice(-2), ['o/after-dead', 'o/after-gone']);
+        assert.deepStrictEqual(fs.readdirSync(sharedCache).filter((name) => name.startsWith('config.json')), ['config.json'], 'no lock or temporary file is left');
+        assert.strictEqual(fs.statSync(path.join(sharedCache, 'config.json')).mode & 0o777, 0o600);
+        // Processes writing at once lose nothing of each other's.
+        const writers = Array.from({ length: 4 }, (_, n) => new Promise((resolve) => {
+          const child = require('child_process').spawn(process.execPath, ['--input-type=module', '-e', `
+            const helper = await import(${JSON.stringify(pathToFileURL(path.join(helperDir, 'lean-lens-helper.mjs')).href)});
+            const made = helper.createHelper({ cacheDir: ${JSON.stringify(sharedCache)}, log: () => {}, sandbox: false });
+            for (let i = 0; i < 25; i++) made.allow('w${n}/r' + i);
+            made.shutdown();
+            process.exit(0);
+          `], { stdio: ['ignore', 'ignore', 'pipe'] });
+          let err = '';
+          child.stderr.on('data', (chunk) => { err += chunk; });
+          child.on('exit', (code) => resolve({ code, err }));
+        }));
+        for (const { code, err } of await Promise.all(writers)) assert.strictEqual(code, 0, err);
+        const allowed = new Set(onDisk().allow);
+        for (let n = 0; n < 4; n++) for (let i = 0; i < 25; i++) assert(allowed.has(`w${n}/r${i}`), `w${n}/r${i} was kept`);
+      }
+      // The cases a review of the settings' handling found: a running helper takes a link changed
+      // beside it as it is now, path and mode together; an explicit restriction holds; a change
+      // that cannot be saved changes nothing; an unreadable file is an error and is left as it is;
+      // the lock is its living owner's.
+      {
+        const { run: settingsScenarios } = await import(pathToFileURL(path.join(__dirname, 'settings_scenarios.mjs')).href);
+        const failed = await settingsScenarios({ helperDir });
+        assert.deepStrictEqual(failed, [], failed.join('\n'));
+      }
       assert.strictEqual(ask('GET', '/status').body.format, DATA_FORMAT_VERSION);
       assert.strictEqual(ask('GET', '/status').body.sandbox, await h.sandbox());
       // A repository that was not allowed is never touched.
-      const refused = ask('POST', '/run', { repo: 'o/r', sha, paths: ['A.lean'] });
+      const refused = ask('POST', '/v2/run', { repo: 'o/r', sha, paths: ['A.lean'] });
       assert.strictEqual(refused.status, 403);
       assert.strictEqual(refused.body.state, 'not_allowed');
       assert.strictEqual(ask('POST', '/file', { repo: 'o/r', sha, path: 'A.lean' }).body.state, 'not_allowed');
-      assert.strictEqual(ask('POST', '/allow', { repo: 'o/r' }).body.ok, true);
+      // What changes something is asked for at a route a helper of version 1 does not have
+      // (`/v2/…`), and only there: the old routes are gone.
+      assert.strictEqual(ask('POST', '/allow', { repo: 'o/r' }).status, 404);
+      assert.strictEqual(ask('POST', '/file', { repo: 'o/r', sha, path: 'A.lean' }).body.state, 'not_allowed', 'nothing was allowed at the old route');
+      assert.strictEqual(ask('POST', '/v2/allow', { repo: 'o/r' }).body.ok, true);
       assert.strictEqual(ask('POST', '/file', { repo: 'o/r', sha, path: 'A.lean' }).body.state, 'missing');
+      assert.strictEqual(ask('POST', '/run', { repo: 'o/r', sha, paths: ['A.lean'] }).status, 404);
+      assert.strictEqual(ask('GET', `/job?repo=o/r&sha=${sha}`).body.state, 'idle', 'nor started at the old one');
       assert.strictEqual(ask('GET', `/job?repo=o/r&sha=${sha}`).body.state, 'idle');
       assert.strictEqual(ask('POST', '/file', { repo: 'o/r', sha: 'main', path: 'A.lean' }).status, 400);
       assert.strictEqual(ask('POST', '/file', { repo: 'o/r', sha, path: '../../etc/passwd.lean' }).status, 400);
-      assert.strictEqual(ask('POST', '/run', { repo: 'o/r', sha, paths: ['A.lean', '/etc/x.lean'] }).status, 400);
-      assert.strictEqual(ask('POST', '/allow', { repo: '../..' }).status, 400);
+      assert.strictEqual(ask('POST', '/v2/run', { repo: 'o/r', sha, paths: ['A.lean', '/etc/x.lean'] }).status, 400);
+      assert.strictEqual(ask('POST', '/v2/allow', { repo: '../..' }).status, 400);
       // Once Lean has run, the file's data is served from disk.
-      const stored = path.join(root, 'cache', 'data', `v${DATA_FORMAT_VERSION}`, 'o', 'r', sha, 'Sample.lean.json');
-      fs.mkdirSync(path.dirname(stored), { recursive: true });
-      fs.writeFileSync(stored, JSON.stringify(data));
+      // (Not from where earlier versions kept results, one per commit whichever copy made it:
+      // another pull request's code could have shaped those.)
+      const results = (cache) => path.join(cache, 'data', `v${DATA_FORMAT_VERSION}-contexts`, 'o', 'r');
+      const keep = (target, value) => { fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, JSON.stringify(value)); };
+      const old = path.join(root, 'cache', 'data', `v${DATA_FORMAT_VERSION}`, 'o', 'r', sha, 'Sample.lean.json');
+      keep(old, data);
+      assert.strictEqual(ask('POST', '/file', { repo: 'o/r', sha, path: 'Sample.lean' }).body.state, 'missing', 'a result of an earlier version is not served');
+      assert.strictEqual(ask('POST', '/file', { repo: 'o/r', sha, pr: 7, side: 'head', path: 'Sample.lean' }).body.state, 'missing', 'on no side of any pull request');
+      assert.strictEqual(h.fileState('o/r', sha, 'Sample.lean').state, 'missing');
+      assert(fs.existsSync(old), 'it is left where it is');
+      keep(path.join(results(path.join(root, 'cache')), 'commit', sha, 'Sample.lean.json'), data);
       const ready = ask('POST', '/file', { repo: 'o/r', sha, path: 'Sample.lean' });
+      // Every answer says which helper gives it, a refusal too: the extension uses none that
+      // does not (below), and so tells this helper's refusals from an older one's.
+      assert.strictEqual(helper.HELPER_VERSION, 2);
+      for (const answer of [ready, ask('GET', '/status'), ask('POST', '/v2/allow', { repo: 'o/r' }), ask('GET', `/job?repo=o/r&sha=${sha}`), ask('POST', '/file', { repo: 'o/r', sha, path: 'A.lean' })]) {
+        assert.strictEqual(answer.status === 200 && answer.body.helper, 2, JSON.stringify(answer.body).slice(0, 80));
+      }
+      for (const [answer, status] of [[ask('POST', '/v2/run', { repo: 'o/elsewhere', sha, paths: ['A.lean'] }), 403], [ask('POST', '/file', { repo: 'o/r', sha: 'main', path: 'A.lean' }), 400], [ask('POST', '/run', { repo: 'o/r', sha, paths: ['A.lean'] }), 404]]) {
+        assert.strictEqual(answer.status, status);
+        assert.strictEqual(answer.body.helper, 2, JSON.stringify(answer.body));
+      }
+      assert.strictEqual(ask('GET', '/status').body.version, 2);
       assert.strictEqual(ready.body.state, 'ready');
       assert.strictEqual(ready.body.data.hovers.length, data.hovers.length);
+      // Results are kept by where the commit is read as well. What ran for the commit alone is
+      // good wherever the commit is shown; what ran among a pull request's own commits is shown
+      // on that pull request only, and to no other reader of the same commit.
+      for (const at of [{ pr: 7, side: 'head' }, { pr: 7, side: 'base' }, { pr: 8, side: 'head' }, { pr: 7 }, { pr: 7, side: 'sideways' }]) {
+        assert.strictEqual(ask('POST', '/file', Object.assign({ repo: 'o/r', sha, path: 'Sample.lean' }, at)).body.state, 'ready', `the commit's own result, for ${JSON.stringify(at)}`);
+      }
+      keep(path.join(results(path.join(root, 'cache')), 'pr-7', sha, 'Seven.lean.json'), Object.assign({}, data, { lean: 'from #7' }));
+      const seven = ask('POST', '/file', { repo: 'o/r', sha, pr: 7, side: 'head', path: 'Seven.lean' });
+      assert.strictEqual(seven.body.state, 'ready');
+      assert.strictEqual(seven.body.data.lean, 'from #7');
+      assert.strictEqual(ask('POST', '/file', { repo: 'o/r', sha, pr: '7', side: 'head', path: 'Seven.lean' }).body.state, 'ready', 'the number may come as text');
+      for (const at of [{}, { pr: 8, side: 'head' }, { pr: 7, side: 'base' }, { pr: 7 }, { pr: 7, side: 'sideways' }, { pr: -7, side: 'head' }, { pr: 7.5, side: 'head' }, { pr: 'x', side: 'head' }, { side: 'head' }]) {
+        assert.strictEqual(ask('POST', '/file', Object.assign({ repo: 'o/r', sha, path: 'Seven.lean' }, at)).body.state, 'missing', `pull request 7's result is not for ${JSON.stringify(at)}`);
+      }
+      assert.strictEqual(h.fileState('o/r', sha, 'Seven.lean', { pr: 7, side: 'head' }).state, 'ready');
+      assert.strictEqual(h.fileState('o/r', sha, 'Seven.lean', { pr: 8, side: 'head' }).state, 'missing');
+      assert.strictEqual(h.fileState('o/r', sha, 'Seven.lean').state, 'missing');
+      // With both, the commit's own is the one shown.
+      keep(path.join(results(path.join(root, 'cache')), 'pr-7', sha, 'Sample.lean.json'), Object.assign({}, data, { lean: 'from #7' }));
+      assert.notStrictEqual(ask('POST', '/file', { repo: 'o/r', sha, pr: 7, side: 'head', path: 'Sample.lean' }).body.data.lean, 'from #7');
+      assert.strictEqual(ask('GET', `/job?repo=o/r&sha=${sha}&pr=7&side=head`).body.state, 'idle');
 
       // Started through a link to its folder (as `/var` is on macOS), the helper still runs.
       fs.symlinkSync(helperDir, path.join(root, 'linked-helper'));
@@ -2012,6 +2943,29 @@ console.log("22. Testing real Lean data (the local helper)...");
         assert.throws(() => helper.leanInstallation(path.join(at, 'bare/bin/lake')), /not in a Lean installation/);
         assert.throws(() => helper.leanInstallation(path.join(at, 'own/lake')), /not in a Lean installation/);
       }
+      // A run may read its Lean's folder, so that folder holds a Lean and nothing else: a release
+      // as elan installs it, or a build of Lean. A prefix shared with other things is refused.
+      {
+        const at = fs.realpathSync(root);
+        const layout = (name, dirs, files = []) => {
+          for (const dir of dirs) fs.mkdirSync(path.join(at, name, dir), { recursive: true });
+          for (const file of files) fs.writeFileSync(path.join(at, name, file), '');
+          return path.join(at, name);
+        };
+        helper.checkLeanLayout(layout('release', ['bin', 'lib/lean', 'lib/clang', 'include/lean', 'include/clang', 'share/lean', 'src/lean', 'LICENSES'], ['LICENSE', 'bin/lake']));
+        helper.checkLeanLayout(layout('built', ['bin', 'lib/lean', 'lib/temp', 'include/lean', 'share/lean', 'CMakeFiles', 'runtime'], ['CMakeCache.txt', 'stdlib.make', 'Makefile']));
+        for (const [name, dirs] of Object.entries({
+          'usr-local': ['bin', 'lib/lean', 'include/lean', 'share/lean', 'share/man'],
+          'dot-local': ['bin', 'lib/lean', 'share/lean', 'state'],
+          homebrew: ['bin', 'lib/lean', 'include/lean', 'share/lean', 'Cellar', 'etc', 'opt', 'var'],
+          headers: ['bin', 'lib/lean', 'include/lean', 'include/openssl', 'share/lean'],
+        })) assert.throws(() => helper.checkLeanLayout(layout(name, dirs)), /holds other things too/, name);
+        const elanHome = process.env.ELAN_HOME || path.join(os.homedir(), '.elan');
+        for (const name of (fs.existsSync(path.join(elanHome, 'toolchains')) ? fs.readdirSync(path.join(elanHome, 'toolchains')) : []).slice(0, 40)) {
+          const toolchain = path.join(elanHome, 'toolchains', name);
+          if (fs.existsSync(path.join(toolchain, 'lib', 'lean'))) helper.checkLeanLayout(fs.realpathSync(toolchain)); // the Leans installed here pass
+        }
+      }
       const lean = (name, at = '/toolchains/x', files = ['bin/lean 1 2']) => ({ name, root: at, files });
       const dirFor = (toolchain, from = 'https://example.invalid/subverso') => helper.extractorFor(toolchain, from, rev).dirName;
       assert(/^leanprover_lean4_v4\.35\.0-[0-9a-f]{32}$/.test(dirFor(lean('leanprover/lean4:v4.35.0'))));
@@ -2040,6 +2994,15 @@ console.log("22. Testing real Lean data (the local helper)...");
       assert(boot.includes('--port 6000') && boot.includes("--allow 'o/r'") && boot.includes('--no-sandbox') && boot.includes("--clone-base 'file:///x y/'"), boot);
       assert(boot.includes('/workspaces/r}}"') && boot.includes(`--commits-only --link 'o/r='"$CHECKOUT"`), 'it starts from the commits of the codespace\'s own checkout');
       assert(!cs.bootstrapScript({ files: {}, token: 't', repo: 'o/r' }).includes('--no-sandbox'));
+      // A clone base with a user name or password is never written into the script: the
+      // codespace keeps it, and the helper's command line, where its own processes read them.
+      for (const base of ['https://me:secret-token@mirror.example/', 'https://secret-token@mirror.example/git/', 'ssh://me:secret-token@mirror.example/']) {
+        assert(cs.carriesCredentials(base), base);
+        assert.throws(() => cs.bootstrapScript({ files: {}, token: 't', repo: 'o/r', cloneBase: base }), (error) => /--clone-base with a user name or password is not given to a codespace/.test(error.message) && !error.message.includes('secret-token'), base);
+      }
+      for (const base of [null, 'https://mirror.example/git/', 'file:///x y/', '/srv/mirror/']) assert(!cs.carriesCredentials(base), String(base));
+      assert(!cs.bootstrapScript({ files: {}, token: 't', repo: 'o/r' }).includes('--copies'));
+      assert(cs.bootstrapScript({ files: {}, token: 't', repo: 'o/r', copies: '3' }).includes("--allow 'o/r' --copies 3\n"), '--copies goes along to the helper there');
       if (spawnSync('bash', ['--version']).status === 0) {
         assert.strictEqual(spawnSync('bash', ['-n'], { input: boot, encoding: 'utf8' }).status, 0, 'the script is valid bash');
       }
@@ -2146,6 +3109,10 @@ console.log("22. Testing real Lean data (the local helper)...");
         const cloneBase = pathToFileURL(path.join(root, 'remotes')).href;
         const cache3 = path.join(root, 'cache3');
         const copy3 = path.join(cache3, 'repos', 'o', 'r');
+        // The copy itself is a folder in there, named in the helper's notes.
+        // (One per context, the one used last first: `[{context, id}]`.)
+        const copiesIn = (cache) => JSON.parse(fs.readFileSync(path.join(stateOf(cache, 'o/r'), 'copies.json'), 'utf8'));
+        const copyIn = (cache) => path.join(cache, 'repos', 'o', 'r', copiesIn(cache)[0].id);
         const runOnce = async (options) => {
           const made = helper.createHelper(Object.assign({ cacheDir: cache3, cloneBase, log: () => {} }, options));
           made.allow('o/r');
@@ -2158,7 +3125,7 @@ console.log("22. Testing real Lean data (the local helper)...");
         };
         // The copy stays for a while after a run, and goes when the helper stops.
         const h3 = await runOnce({});
-        assert.strictEqual(fs.readFileSync(path.join(copy3, 'A.lean'), 'utf8'), 'def a := 1\n', 'the commit is checked out in the copy');
+        assert.strictEqual(fs.readFileSync(path.join(copyIn(cache3), 'A.lean'), 'utf8'), 'def a := 1\n', 'the commit is checked out in the copy');
         assert.strictEqual(fs.readFileSync(path.join(stateOf(cache3, 'o/r'), 'owner'), 'utf8').trim(), String(process.pid), 'and this helper is noted as using it');
         h3.shutdown();
         assert(!fs.existsSync(copy3) && !fs.existsSync(stateOf(cache3, 'o/r')), 'stopping removes the copy');
@@ -2167,9 +3134,416 @@ console.log("22. Testing real Lean data (the local helper)...");
         const h4 = await runOnce({ tidyMinutes: 0 });
         assert(!fs.existsSync(copy3), 'removed when the run is over');
         h4.shutdown();
+        // A clone base with credentials in it (`--clone-base https://<user>:<token>@host/`, a
+        // private mirror): git is given them for the clone and later fetches, and the copy keeps
+        // the URL without them as its `origin`. Served here over git's plain HTTP, which asks
+        // for them (401) and notes whether they came.
+        {
+          const SECRET = 'clone-base-secret';
+          const bare = path.join(root, 'remotes', 'o', 'r.git');
+          const served = [];
+          // (git's own server for HTTP, `git http-backend`, behind a check of the credentials.)
+          const backend = path.join(spawnSync('git', ['--exec-path'], { encoding: 'utf8' }).stdout.trim(), 'git-http-backend');
+          const server = require('http').createServer((request, response) => {
+            const auth = request.headers.authorization;
+            served.push({ url: request.url, auth: Boolean(auth) });
+            if (auth !== `Basic ${Buffer.from(`me:${SECRET}`).toString('base64')}`) { response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="mirror"' }); response.end(); return; }
+            const url = new URL(request.url, 'http://x');
+            const cgi = require('child_process').spawn(backend, [], { env: {
+              GIT_PROJECT_ROOT: path.join(root, 'remotes'), GIT_HTTP_EXPORT_ALL: '1', PATH_INFO: decodeURIComponent(url.pathname), QUERY_STRING: url.search.slice(1),
+              REQUEST_METHOD: request.method, CONTENT_TYPE: request.headers['content-type'] || '', REMOTE_USER: 'me', PATH: process.env.PATH,
+              // (As GitHub does: a clone may leave out the files' contents, and fetch them when it checks them out.)
+              GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'uploadpack.allowFilter', GIT_CONFIG_VALUE_0: 'true',
+              ...(request.headers['content-encoding'] ? { HTTP_CONTENT_ENCODING: request.headers['content-encoding'] } : {}), ...(request.headers['git-protocol'] ? { GIT_PROTOCOL: request.headers['git-protocol'] } : {}),
+            } });
+            request.pipe(cgi.stdin);
+            const out = [];
+            cgi.stdout.on('data', (chunk) => out.push(chunk));
+            cgi.on('close', () => {
+              const all = Buffer.concat(out);
+              const split = all.indexOf('\r\n\r\n');
+              const headers = {};
+              let status = 200;
+              for (const line of all.subarray(0, split).toString().split('\r\n')) {
+                const [name, ...rest] = line.split(':');
+                if (/^status$/i.test(name)) status = Number.parseInt(rest.join(':'), 10); else headers[name] = rest.join(':').trim();
+              }
+              response.writeHead(status, headers);
+              response.end(all.subarray(split + 4));
+            });
+          });
+          await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+          const host = `127.0.0.1:${server.address().port}`;
+          const cacheAuth = path.join(root, 'cache-auth');
+          const progress = [];
+          // The reader's git may have a credential helper (on macOS one that keeps what works in
+          // the keychain). Here it is one that notes when it is asked, in place of the user's.
+          const asked = path.join(root, 'credential-helper-asked');
+          const askedHelper = path.join(root, 'credential-helper');
+          fs.writeFileSync(askedHelper, `#!/bin/sh\necho "$1" >> '${asked}'\ncat > /dev/null\n`, { mode: 0o755 });
+          const envBefore = { count: process.env.GIT_CONFIG_COUNT, keys: [0, 1].map((i) => [process.env[`GIT_CONFIG_KEY_${i}`], process.env[`GIT_CONFIG_VALUE_${i}`]]) };
+          Object.assign(process.env, { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '', GIT_CONFIG_KEY_1: 'credential.helper', GIT_CONFIG_VALUE_1: askedHelper });
+          const authed = helper.createHelper({ cacheDir: cacheAuth, cloneBase: `http://me:${SECRET}@${host}/`, keepBuilds: true, log: (line) => progress.push(line) });
+          // (Both commits on one pull request's side, so that the second is fetched into its copy.)
+          const at = { pr: 7, side: 'head' };
+          const authedRun = async (sha) => {
+            authed.allow('o/r');
+            authed.start({ repo: 'o/r', sha, paths: ['A.lean'], ...at });
+            while (authed.status('o/r', sha, at).state === 'pending') await tick(20);
+            assert.strictEqual(authed.status('o/r', sha, at).state, 'done', authed.status('o/r', sha, at).error);
+            await authed.idle();
+          };
+          try {
+            await authedRun(commit);
+            const copyA = copyIn(cacheAuth);
+            assert.strictEqual(fs.readFileSync(path.join(copyA, 'A.lean'), 'utf8'), 'def a := 1\n', 'cloned, with the credentials');
+            assert(served.some((one) => one.auth), 'which git sent');
+            assert.strictEqual(git(copyA, 'config', 'remote.origin.partialclonefilter'), 'blob:none', '(a copy without the files\' contents, which checking out fetched)');
+            // A commit the copy does not have yet: fetched from `origin`, with them too.
+            const work = path.join(root, 'auth-work');
+            git(root, 'clone', '--quiet', bare, work);
+            fs.writeFileSync(path.join(work, 'A.lean'), 'def a := 2\n');
+            git(work, 'commit', '--quiet', '-am', 'two');
+            const later = git(work, 'rev-parse', 'HEAD');
+            git(work, 'push', '--quiet', 'origin', 'HEAD:main');
+            await authedRun(later);
+            assert.strictEqual(copyIn(cacheAuth), copyA, 'the same copy');
+            assert.strictEqual(fs.readFileSync(path.join(copyA, 'A.lean'), 'utf8'), 'def a := 2\n', 'fetched');
+            assert.strictEqual(git(copyA, 'remote', 'get-url', 'origin'), `http://${host}/o/r.git`, 'the copy\'s origin is the URL without them');
+            const everyFile = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory()
+              ? everyFile(path.join(dir, entry.name)) : [[path.join(dir, entry.name), entry.isFile() ? fs.readFileSync(path.join(dir, entry.name), 'latin1') : '']]));
+            const inCopy = everyFile(copyA).filter(([, text]) => text.includes(SECRET)).map(([file]) => path.relative(copyA, file));
+            assert.deepStrictEqual(inCopy, [], 'and they are nowhere in it');
+            assert(!fs.existsSync(path.join(copyA, '.git', 'FETCH_HEAD')));
+            assert(!progress.some((line) => line.includes(SECRET)) && progress.some((line) => line.includes(`Cloning http://${host}/o/r.git`)), 'nor in what the run says');
+            assert.strictEqual(fs.existsSync(asked) ? fs.readFileSync(asked, 'utf8') : '', '', 'nor given to a credential helper, which would keep them');
+          } finally {
+            authed.shutdown();
+            server.close();
+            const restore = (name, value) => { if (value === undefined) delete process.env[name]; else process.env[name] = value; };
+            restore('GIT_CONFIG_COUNT', envBefore.count);
+            envBefore.keys.forEach(([key, value], i) => { restore(`GIT_CONFIG_KEY_${i}`, key); restore(`GIT_CONFIG_VALUE_${i}`, value); });
+          }
+          // A query or fragment in it (where a signed URL or a token goes) leaves no place for the
+          // repository's path, which git puts at the end: refused as the helper starts.
+          for (const base of [`https://${host}/mirror?token=${SECRET}`, `https://${host}/mirror/#${SECRET}`]) {
+            assert.throws(() => helper.createHelper({ cacheDir: path.join(root, 'cache-auth-query'), cloneBase: base, log: () => {} }), /--clone-base takes a URL without a query or fragment/, base);
+          }
+          assert(!fs.existsSync(path.join(root, 'cache-auth-query')), 'before anything is written');
+        }
+
+        // From a linked checkout, the copy (which the project's code can read) takes only what
+        // is public: the commit being read, not the checkout's other branches; its origin without
+        // the token the URL carries; nothing of its build; and of its dependencies only those
+        // the commit's manifest names, as far as they are what the manifest says.
+        const linked = path.join(root, 'linked');
+        git(root, 'clone', '--quiet', origin, linked);
+        // (A token in the user part, and a signed URL's in the query.)
+        git(linked, 'remote', 'set-url', 'origin', 'https://me:secret-token@example.invalid/o/r.git?X-Signature=secret-query#secret-fragment');
+        git(linked, 'checkout', '--quiet', '-b', 'wip');
+        fs.writeFileSync(path.join(linked, 'Secret.lean'), 'theorem unpublished : True := trivial\n');
+        git(linked, 'add', 'Secret.lean');
+        git(linked, 'commit', '--quiet', '-m', 'not pushed');
+        const unpushed = git(linked, 'rev-parse', 'HEAD');
+        git(linked, 'checkout', '--quiet', 'main');
+        fs.writeFileSync(path.join(linked, 'lakefile.lean'), 'import Lake\n');
+        git(linked, 'add', 'lakefile.lean');
+        git(linked, 'commit', '--quiet', '-m', 'a later commit, so the one read is not the tip');
+        fs.mkdirSync(path.join(linked, '.lake', 'build'), { recursive: true });
+        fs.writeFileSync(path.join(linked, '.lake', 'build', 'Secret.olean'), 'built');
+        // A dependency as Lake keeps it: a git checkout of its own. This one has a token in its
+        // settings, a commit and an edit that were never published, and a build of that edit.
+        // Beside it, a package the manifest no longer names, left from another branch.
+        const MARK = 'synthetic-private-marker';
+        const dep = path.join(linked, '.lake', 'packages', 'dep');
+        fs.mkdirSync(dep, { recursive: true });
+        git(dep, 'init', '--quiet');
+        fs.writeFileSync(path.join(dep, 'Dep.lean'), 'def dep := 1\n');
+        git(dep, 'add', 'Dep.lean');
+        git(dep, 'commit', '--quiet', '-m', `unpublished ${MARK}`);
+        git(dep, 'remote', 'add', 'origin', `https://me:${MARK}@example.invalid/o/dep.git`);
+        fs.writeFileSync(path.join(dep, 'Dep.lean'), `def dep := 1 -- ${MARK}\n`);
+        fs.writeFileSync(path.join(dep, 'Dep.olean'), `built from ${MARK}`);
+        fs.mkdirSync(path.join(linked, '.lake', 'packages', 'stale'));
+        fs.writeFileSync(path.join(linked, '.lake', 'packages', 'stale', 'Stale.lean'), `-- ${MARK}\n`);
+        fs.writeFileSync(path.join(linked, 'lake-manifest.json'), JSON.stringify({ version: '1.1.0', packages: [{ name: 'dep', type: 'git', url: 'https://example.invalid/o/dep.git', rev: git(dep, 'rev-parse', 'HEAD') }] }));
+        // Every file of a copy, with what it holds. (A git object is compressed, so a commit's
+        // message is looked for by asking git, below.)
+        const filesOf = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory()
+          ? filesOf(path.join(dir, entry.name)) : [[path.join(dir, entry.name), entry.isFile() ? fs.readFileSync(path.join(dir, entry.name), 'latin1') : '']]));
+        const linkedRun = async (options) => {
+          const made = helper.createHelper(Object.assign({ cacheDir: cache3, cloneBase, log: () => {} }, options));
+          made.link('o/r', linked);
+          made.allow('o/r');
+          made.start({ repo: 'o/r', sha: commit, pr: null, paths: ['A.lean'] });
+          while (made.status('o/r', commit).state === 'pending') await tick(20);
+          assert.strictEqual(made.status('o/r', commit).state, 'done', made.status('o/r', commit).error);
+          return made;
+        };
+        // (The commit read here has no manifest, so it names no dependency to take: see below
+        // for one that does.)
+        const hl = await linkedRun({});
+        const copyL = copyIn(cache3);
+        assert(!fs.existsSync(path.join(copyL, '.lake')), 'nothing of the checkout\'s .lake: no dependency, no build');
+        const taken = filesOf(copyL);
+        assert.deepStrictEqual(taken.filter(([file, text]) => text.includes(MARK) || /stale|Dep\./i.test(path.relative(copyL, file))).map(([file]) => path.relative(copyL, file)), [], 'no file of a dependency, nor what one holds');
+        assert(!spawnSync('git', ['-C', copyL, 'log', '--all', '--format=%B'], { encoding: 'utf8' }).stdout.includes(MARK) && !spawnSync('git', ['-C', copyL, 'config', '--list', '--local'], { encoding: 'utf8' }).stdout.includes(MARK), 'nor in the copy\'s own git');
+        assert.strictEqual(spawnSync('git', ['-C', copyL, 'count-objects', '-v'], { encoding: 'utf8' }).stdout.match(/^count: (\d+)/m)[1], '3', 'one commit, its tree and its file: nothing else of any object store');
+        assert.strictEqual(git(copyL, 'remote', 'get-url', 'origin'), `${cloneBase}/o/r.git`, 'the repository\'s own URL, as without a link: not the checkout\'s');
+        assert(!/secret-(token|query|fragment)|example\.invalid/.test(fs.readFileSync(path.join(copyL, '.git', 'config'), 'utf8')), 'no token in the copy');
+        assert.strictEqual(git(copyL, 'remote'), 'origin', 'no remote for the checkout');
+        assert.notStrictEqual(spawnSync('git', ['-C', copyL, 'cat-file', '-e', `${unpushed}^{commit}`]).status, 0, 'no unpushed commit');
+        assert(!fs.existsSync(path.join(copyL, '.git', 'FETCH_HEAD')), 'no note of the checkout\'s path');
+        assert.strictEqual(fs.readFileSync(path.join(copyL, 'A.lean'), 'utf8'), 'def a := 1\n', 'the commit read is checked out');
+        await hl.idle();
+        hl.shutdown();
+        assert(!fs.existsSync(copy3), 'stopping removes the copy');
+        const settings3 = JSON.parse(fs.readFileSync(path.join(cache3, 'config.json'), 'utf8'));
+        fs.writeFileSync(path.join(cache3, 'config.json'), JSON.stringify(Object.assign(settings3, { links: {} })));
+
+        // --- The dependencies of a linked checkout. A package is taken, with its build, when the
+        // manifest of the commit read names it at the commit it is at, and nothing in it is the
+        // user's own work; with a git folder made anew. Lake fetches the others. (No Lean is
+        // needed: a `lake` that only notes what it is asked stands in, as `elan` names it.)
+        {
+          const NOTE = 'synthetic-private-note';
+          const vet = path.join(root, 'vetted');
+          const script = (file, lines) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `#!/bin/sh\n${lines.join('\n')}\n`, { mode: 0o755 }); };
+          const lake = path.join(vet, 'toolchain', 'bin', 'lake');
+          fs.mkdirSync(path.join(vet, 'toolchain', 'lib', 'lean'), { recursive: true });
+          script(lake, [
+            'case "$1 $2" in',
+            '  "env true") echo asked > fetched.txt;;', // (the step that fetches what is missing)
+            '  "build subverso-extract-mod") mkdir -p .lake/build/bin && echo "#!/bin/sh" > .lake/build/bin/subverso-extract-mod;;',
+            '  "env printenv") ;;',
+            '  *) exit 1;;',
+            'esac',
+          ]);
+          script(path.join(vet, 'bin', 'elan'), ['case "$1 $2" in', '  "toolchain list") echo vet-toolchain;;', `  "which lake") echo '${lake}';;`, '  *) exit 1;;', 'esac']);
+          // What each package is upstream: one commit, or two.
+          const upstream = (name, commits = 1) => {
+            const dir = path.join(vet, 'up', name);
+            fs.mkdirSync(dir, { recursive: true });
+            git(dir, 'init', '--quiet');
+            fs.writeFileSync(path.join(dir, '.gitignore'), '.lake\nnotes.txt\n');
+            const revs = [];
+            for (let i = 0; i < commits; i++) {
+              fs.writeFileSync(path.join(dir, 'Lib.lean'), `def ${name} := ${i}\n`);
+              git(dir, 'add', '-A');
+              git(dir, 'commit', '--quiet', '-m', `${name} ${i}`);
+              revs.push(git(dir, 'rev-parse', 'HEAD'));
+            }
+            return revs;
+          };
+          const names = ['good', 'edited', 'unpublished', 'moved', 'stashed', 'elsewhere'];
+          const revs = Object.fromEntries(names.map((name) => [name, upstream(name, name === 'moved' ? 2 : 1)]));
+          const urlOf = (name) => `https://example.invalid/o/${name}.git`;
+          const manifestOf = (some) => JSON.stringify({ version: '1.1.0', packagesDir: '.lake/packages', packages: some.map((name) => ({ name, type: 'git', url: urlOf(name), rev: revs[name][revs[name].length - 1] })) });
+          // The project: its first commit depends on `good` alone, its second on all of them.
+          const project = path.join(vet, 'project');
+          fs.mkdirSync(project);
+          git(project, 'init', '--quiet');
+          fs.writeFileSync(path.join(project, 'lakefile.toml'), 'name = "v"\n');
+          fs.writeFileSync(path.join(project, 'lean-toolchain'), 'vet-toolchain\n');
+          fs.writeFileSync(path.join(project, 'A.lean'), 'def a := 1\n');
+          fs.writeFileSync(path.join(project, '.gitignore'), '.lake\n');
+          const commitWith = (some) => {
+            fs.writeFileSync(path.join(project, 'lake-manifest.json'), manifestOf(some));
+            git(project, 'add', '-A');
+            git(project, 'commit', '--quiet', '-m', `depends on ${some.join(', ')}`);
+            return git(project, 'rev-parse', 'HEAD');
+          };
+          const one = commitWith(['good']);
+          const all = commitWith(names);
+          fs.mkdirSync(path.join(vet, 'remotes', 'o'), { recursive: true });
+          git(vet, 'clone', '--quiet', '--bare', project, path.join(vet, 'remotes', 'o', 'v.git'));
+          // The reader's checkout, at the first commit, with every package as Lake or they left it.
+          const mine = path.join(vet, 'mine');
+          git(vet, 'clone', '--quiet', project, mine);
+          git(mine, 'checkout', '--quiet', '--detach', one);
+          const pkg = (name) => path.join(mine, '.lake', 'packages', name);
+          fs.mkdirSync(path.join(mine, '.lake', 'packages'), { recursive: true });
+          for (const name of names) {
+            git(vet, 'clone', '--quiet', path.join(vet, 'up', name), pkg(name));
+            // (The remote's URL carries a token, as one for a private fork would: in the user
+            // part, or for `good` in the query too, as a signed URL does.)
+            git(pkg(name), 'remote', 'set-url', 'origin', `https://me:${NOTE}@example.invalid/o/${name}.git${name === 'good' ? `?token=${NOTE}` : ''}`);
+            fs.mkdirSync(path.join(pkg(name), '.lake', 'build', 'lib'), { recursive: true });
+            fs.writeFileSync(path.join(pkg(name), '.lake', 'build', 'lib', 'Lib.olean'), `built ${name}`);
+          }
+          // `good` is as the manifest says. What is the user's own around it does not matter,
+          // and does not come along: settings, a hook, an ignored file, Lake's old output folder.
+          git(pkg('good'), 'config', 'credential.helper', `store --file=/${NOTE}`);
+          fs.mkdirSync(path.join(pkg('good'), '.git', 'hooks'), { recursive: true });
+          fs.writeFileSync(path.join(pkg('good'), '.git', 'hooks', 'post-checkout'), `#!/bin/sh\necho ${NOTE}\n`, { mode: 0o755 });
+          fs.writeFileSync(path.join(pkg('good'), 'notes.txt'), NOTE);
+          fs.mkdirSync(path.join(pkg('good'), 'build'));
+          fs.writeFileSync(path.join(pkg('good'), 'build', 'Old.olean'), NOTE);
+          // The others are not: a file edited; a commit never pushed, on a branch; another
+          // commit than the manifest's; something stashed; another remote than the manifest's.
+          fs.writeFileSync(path.join(pkg('edited'), 'Lib.lean'), `def edited := 0 -- ${NOTE}\n`);
+          git(pkg('unpublished'), 'checkout', '--quiet', '-b', 'wip');
+          fs.writeFileSync(path.join(pkg('unpublished'), 'Wip.lean'), `-- ${NOTE}\n`);
+          git(pkg('unpublished'), 'add', '-A');
+          git(pkg('unpublished'), 'commit', '--quiet', '-m', NOTE);
+          git(pkg('unpublished'), 'checkout', '--quiet', '--detach', revs.unpublished[0]);
+          git(pkg('moved'), 'checkout', '--quiet', '--detach', revs.moved[0]);
+          fs.writeFileSync(path.join(pkg('stashed'), 'Lib.lean'), `def stashed := 0 -- ${NOTE}\n`);
+          git(pkg('stashed'), 'stash', '--quiet');
+          git(pkg('elsewhere'), 'remote', 'set-url', 'origin', 'https://example.invalid/me/private-fork.git');
+          // And one that no manifest names any more.
+          fs.mkdirSync(path.join(pkg('stale'), '.lake', 'build'), { recursive: true });
+          fs.writeFileSync(path.join(pkg('stale'), 'Stale.lean'), `-- ${NOTE}\n`);
+          const before = filesOf(mine).map(([file, text]) => `${file}\0${text}`).filter((entry) => !/\.git\/index\0/.test(entry)).sort();
+
+          const cacheV = path.join(vet, 'cache');
+          const copyOf = (sha) => path.join(cacheV, 'repos', 'o', 'v', JSON.parse(fs.readFileSync(path.join(stateOf(cacheV, 'o/v'), 'copies.json'), 'utf8')).find((copy) => copy.context === `commit:${sha}`).id);
+          const said = [];
+          const pathBefore = process.env.PATH;
+          process.env.PATH = `${path.join(vet, 'bin')}${path.delimiter}${pathBefore}`;
+          // (`relink`: false for a helper started without `--link`, which goes by the link it remembers.)
+          const runAt = async (sha, options = {}, onSay = null, relink = true) => {
+            said.length = 0;
+            const made = helper.createHelper(Object.assign({ cacheDir: cacheV, cloneBase: pathToFileURL(path.join(vet, 'remotes')).href, subverso: project, subversoRev: one, keepBuilds: true, copies: 4, sandbox: false, log: (message) => { said.push(message); if (onSay) onSay(message); } }, options));
+            if (relink) made.link('o/v', mine);
+            made.allow('o/v');
+            made.start({ repo: 'o/v', sha, pr: null, paths: ['A.lean'] });
+            while (made.status('o/v', sha).state === 'pending') await tick(20);
+            await made.idle();
+            assert.strictEqual(made.fileState('o/v', sha, 'A.lean').error.split(':')[0], 'Lean could not process the file', `the run went through every step: ${JSON.stringify(made.fileState('o/v', sha, 'A.lean'))}\n${said.join('\n')}`);
+            made.shutdown();
+            return copyOf(sha);
+          };
+          try {
+            // All that the commit asks for is there and as it says: taken, and nothing is fetched.
+            const copyOne = await runAt(one);
+            const good = path.join(copyOne, '.lake', 'packages', 'good');
+            assert.deepStrictEqual(fs.readdirSync(path.join(copyOne, '.lake', 'packages')), ['good']);
+            assert.strictEqual(fs.readFileSync(path.join(good, 'Lib.lean'), 'utf8'), 'def good := 0\n', 'its files, checked out');
+            assert.strictEqual(fs.readFileSync(path.join(good, '.lake', 'build', 'lib', 'Lib.olean'), 'utf8'), 'built good', 'and its build');
+            assert.deepStrictEqual(fs.readdirSync(good).sort(), ['.git', '.gitignore', '.lake', 'Lib.lean'], 'not what is ignored or untracked there');
+            assert(!fs.existsSync(path.join(copyOne, 'fetched.txt')), 'no step with the network: there was nothing to fetch');
+            // Its git folder is a new one: what Lake asks of it, and nothing of the package's own.
+            assert.strictEqual(git(good, 'rev-parse', 'HEAD'), revs.good[0], 'at the manifest\'s commit');
+            assert.strictEqual(git(good, 'status', '--porcelain'), '', 'as that commit has it');
+            assert.strictEqual(git(good, 'config', '--local', '--list').split('\n').filter((line) => !/^core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks)=/.test(line)).sort().join('\n'),
+              `remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*\nremote.origin.url=${urlOf('good')}`, 'its settings: the remote, without the token, and no more');
+            assert.strictEqual(git(good, 'for-each-ref'), '', 'no branch, no tag, no stash');
+            assert.strictEqual(spawnSync('git', ['-C', good, 'count-objects', '-v'], { encoding: 'utf8' }).stdout.match(/^count: (\d+)/m)[1], '4', 'one commit, its tree and its two files');
+            for (const gone of ['hooks', 'logs', 'FETCH_HEAD', 'ORIG_HEAD', 'packed-refs']) assert(!fs.existsSync(path.join(good, '.git', gone)), `no ${gone}`);
+            assert.deepStrictEqual(filesOf(copyOne).filter(([, text]) => text.includes(NOTE)).map(([file]) => path.relative(copyOne, file)), [], 'none of what was the user\'s own');
+            assert(said.some((line) => line.includes('stale is not taken from the linked checkout: the manifest does not name it')), said.join('\n'));
+            // Only into a copy this run has just made. In this one the project's code has run:
+            // it can remove `.lake`, and leave a program behind to wait for the helper to write
+            // there. Another run of the same commit takes nothing then, and says why.
+            fs.rmSync(path.join(copyOne, '.lake'), { recursive: true, force: true });
+            assert.strictEqual(await runAt(one), copyOne, 'the same copy');
+            assert(!fs.existsSync(path.join(copyOne, '.lake', 'packages')), 'nothing is taken into a copy the project\'s code has run in');
+            assert(said.some((line) => line.includes('no dependency is taken from the linked checkout: the project\'s code has run in this copy before')), said.join('\n'));
+            assert(!said.some((line) => line.includes('Taking dependencies from')), 'nor looked for');
+
+            // A commit that asks for the others too: `good` again, and each of the others left to
+            // Lake, with a word why. (So there is a step that fetches.)
+            const copyAll = await runAt(all);
+            assert.deepStrictEqual(fs.readdirSync(path.join(copyAll, '.lake', 'packages')), ['good']);
+            assert(fs.existsSync(path.join(copyAll, 'fetched.txt')), 'the rest is for Lake to fetch');
+            assert.deepStrictEqual(filesOf(copyAll).filter(([, text]) => text.includes(NOTE)).map(([file]) => path.relative(copyAll, file)), []);
+            const reasons = {
+              edited: 'it has changes that are not committed',
+              unpublished: 'it has commits that are not on its remote',
+              moved: `it is at ${revs.moved[0].slice(0, 10)}, and the manifest names ${revs.moved[1].slice(0, 10)}`,
+              stashed: 'it has stashed changes',
+              elsewhere: 'its remote is not the one the manifest names',
+              stale: 'the manifest does not name it',
+            };
+            const skipped = said.filter((line) => line.includes('is not taken from the linked checkout'));
+            assert.deepStrictEqual(skipped.map((line) => line.replace(/^.*?: /, '')).sort(), Object.entries(reasons).map(([name, why]) => `${name} is not taken from the linked checkout: ${why}`).sort(), 'one line for each, saying why');
+
+            // --commits-only: none of them.
+            fs.rmSync(path.join(cacheV, 'repos'), { recursive: true, force: true });
+            fs.rmSync(stateOf(cacheV, 'o/v'), { recursive: true, force: true });
+            const copyBare = await runAt(one, { linkedBuilds: false });
+            assert(!fs.existsSync(path.join(copyBare, '.lake', 'packages')) && fs.existsSync(path.join(copyBare, 'fetched.txt')), 'with --commits-only nothing is taken, and Lake fetches');
+            assert(!fs.existsSync(path.join(copyBare, '.git', 'logs', 'HEAD')), 'the copy keeps no reflog, which would name whoever runs the helper');
+            assert(!said.some((line) => line.includes('linked checkout:')), 'nor looked at');
+            // The restriction holds for every later run, whatever copy it uses. A copy that took
+            // the checkout's dependencies, kept between runs (`--keep-builds`), is not used by a
+            // run started with --commits-only: that run gets a new copy, without them.
+            const fresh = () => {
+              fs.rmSync(path.join(cacheV, 'repos'), { recursive: true, force: true });
+              fs.rmSync(stateOf(cacheV, 'o/v'), { recursive: true, force: true });
+            };
+            const takenInto = (copy) => fs.existsSync(path.join(copy, '.lake', 'packages', 'good', '.lake', 'build'));
+            const restricted = () => Object.entries(JSON.parse(fs.readFileSync(path.join(cacheV, 'config.json'), 'utf8')).links).filter(([, link]) => link.mode === 'commits-only').map(([repo]) => repo);
+            fresh();
+            const copyShared = await runAt(one);
+            assert(takenInto(copyShared) && restricted().length === 0, 'linked without --commits-only, the dependencies are taken');
+            const copyNarrowed = await runAt(one, { linkedBuilds: false }, null, false);
+            assert.notStrictEqual(copyNarrowed, copyShared, 'a new copy');
+            assert(!fs.existsSync(copyShared), 'and the one that holds the dependencies is gone');
+            assert(!fs.existsSync(path.join(copyNarrowed, '.lake', 'packages')) && fs.existsSync(path.join(copyNarrowed, 'fetched.txt')), 'nothing of them is in the new copy: Lake fetches');
+            assert(said.some((line) => line.includes('it may hold dependencies taken from the linked checkout')), said.join('\n'));
+            assert.deepStrictEqual(restricted(), ['o/v'], 'and the restriction is kept with the link');
+            // Linked with --commits-only, then started again without it (and without --link): the
+            // link is remembered, and so is the restriction, in a fresh copy too.
+            fresh();
+            assert(!takenInto(await runAt(one, { linkedBuilds: false })), 'linked with --commits-only');
+            fresh();
+            const copyPlain = await runAt(one, {}, null, false);
+            assert(!fs.existsSync(path.join(copyPlain, '.lake', 'packages')) && fs.existsSync(path.join(copyPlain, 'fetched.txt')), 'a plain start keeps it');
+            assert(!said.some((line) => line.includes('Taking dependencies from')), said.join('\n'));
+            // `--link` given again without --commits-only lifts it.
+            fresh();
+            assert(takenInto(await runAt(one)), 'linked again: the dependencies are taken');
+            assert.deepStrictEqual(restricted(), []);
+            // The packages are not written where the project's code can reach. A program that
+            // an earlier run left behind in the copy could otherwise put a link to one of the
+            // user's folders where they are about to be written; here one appears the moment
+            // the helper says it is taking them. Nothing is written through it.
+            fs.rmSync(path.join(cacheV, 'repos'), { recursive: true, force: true });
+            fs.rmSync(stateOf(cacheV, 'o/v'), { recursive: true, force: true });
+            const victim = path.join(vet, 'victim');
+            fs.mkdirSync(victim);
+            let planted = 0;
+            const copyRaced = await runAt(one, {}, (message) => {
+              if (!message.includes('Taking dependencies from') || planted++) return;
+              fs.symlinkSync(victim, path.join(copyOf(one), '.lake'));
+            });
+            assert.strictEqual(planted, 1, 'the link was put there while the packages were prepared');
+            assert.deepStrictEqual(fs.readdirSync(victim), [], 'nothing was written through the link');
+            assert(fs.lstatSync(path.join(copyRaced, '.lake')).isSymbolicLink(), 'which is left as it is');
+            assert(said.some((line) => line.includes('no dependency is taken from the linked checkout: its place in the copy changed')), said.join('\n'));
+            // The checkout itself is as it was.
+            assert.deepStrictEqual(filesOf(mine).map(([file, text]) => `${file}\0${text}`).filter((entry) => !/\.git\/index\0/.test(entry)).sort(), before, 'nothing in the checkout was touched');
+          } finally {
+            process.env.PATH = pathBefore;
+          }
+          // What a manifest may name: a plain folder name and a full commit hash, or it is left out.
+          const R = 'a'.repeat(40);
+          const parsed = helper.manifestPackages(JSON.stringify({ packages: [
+            { type: 'git', name: 'ok', url: 'https://example.invalid/x', rev: R, extra: 1 }, { type: 'path', name: 'local', dir: 'sub' },
+            { type: 'git', name: '../up', url: 'u', rev: R }, { type: 'git', name: 'a/b', url: 'u', rev: R }, { type: 'git', name: '.git', url: 'u', rev: R }, { type: 'git', name: '', url: 'u', rev: R },
+            { type: 'git', name: 'short', url: 'u', rev: 'abc123' }, { type: 'git', name: 'branch', url: 'u', rev: 'main' }, { type: 'git', name: 'option', url: 'u', rev: `--upload-pack=${'a'.repeat(26)}` },
+            { type: 'git', name: 'OK', url: 'u', rev: R }, { type: 'git', name: 'nourl', rev: R }, null, 'text',
+          ] }));
+          assert.deepStrictEqual([...parsed], [{ name: 'ok', url: 'https://example.invalid/x', rev: R }]);
+          assert.strictEqual(parsed.complete, false, 'and then not all there is to fetch');
+          assert.strictEqual(helper.manifestPackages(JSON.stringify({ packages: [{ type: 'git', name: 'ok', url: 'u', rev: R }, { type: 'path', name: 'local' }] })).complete, true);
+          for (const bad of ['not json', '[]', '{}', '{"packages":{}}', JSON.stringify({ packagesDir: '../elsewhere', packages: [] })]) assert.strictEqual(helper.manifestPackages(bad), null, bad);
+        }
+        assert.strictEqual(helper.withoutCredentials('https://x-access-token:t0k@github.com/o/r.git'), 'https://github.com/o/r.git');
+        assert.strictEqual(helper.withoutCredentials('https://t0k@github.com/o/r.git'), 'https://github.com/o/r.git');
+        assert.strictEqual(helper.withoutCredentials('ssh://git:pw@github.com/o/r.git'), 'ssh://git@github.com/o/r.git');
+        // A signed URL, or a token in the query: neither is part of which repository it is.
+        assert.strictEqual(helper.withoutCredentials('https://github.com/o/r.git?access_token=t0k'), 'https://github.com/o/r.git');
+        assert.strictEqual(helper.withoutCredentials('https://u:p@git.example.com/o/r?X-Amz-Signature=s1g#frag'), 'https://git.example.com/o/r');
+        assert.strictEqual(helper.withoutCredentials('http://example.com/o/r.git?'), 'http://example.com/o/r.git');
+        for (const kept of ['ssh://git@github.com/o/r.git', 'git@github.com:o/r.git', 'https://github.com/o/r.git', 'https://github.com/leanprover-community/batteries', '/path/to/checkout']) {
+          assert.strictEqual(helper.withoutCredentials(kept), kept);
+        }
         // --keep-builds: it stays, also when the helper stops.
         (await runOnce({ keepBuilds: true })).shutdown();
-        assert(fs.existsSync(path.join(copy3, 'A.lean')));
+        assert(fs.existsSync(path.join(copyIn(cache3), 'A.lean')));
         // Something else where the copy should be, a link to another checkout: the helper makes
         // its own copy there, and leaves alone what the link points to.
         fs.rmSync(copy3, { recursive: true, force: true });
@@ -2181,6 +3555,181 @@ console.log("22. Testing real Lean data (the local helper)...");
         assert(fs.lstatSync(copy3).isDirectory(), 'a real folder now');
         assert.strictEqual(fs.readFileSync(path.join(theirs, 'mine.txt'), 'utf8'), 'mine');
         assert(!fs.existsSync(path.join(theirs, 'A.lean')), 'nothing was checked out through the link');
+
+        // --- Whose code a run executes. Code that ran in a copy can leave files there that shape
+        // later runs. So a pull request's own commits ('head') run in a copy only they use, and
+        // every other commit in a copy only that commit uses: the base side of a pull request, a
+        // commit outside any, a side that was not named.
+        fs.writeFileSync(path.join(origin, 'B.lean'), 'def b := 2\n');
+        git(origin, 'add', 'B.lean');
+        git(origin, 'commit', '--quiet', '-m', 'two');
+        const commit2 = git(origin, 'rev-parse', 'HEAD');
+        git(origin, 'push', '--quiet', path.join(root, 'remotes', 'o', 'r.git'), 'HEAD:refs/heads/pushed');
+        const said3 = [];
+        const hc = helper.createHelper({ cacheDir: cache3, cloneBase, keepBuilds: true, log: (message) => said3.push(message) });
+        assert.strictEqual(hc.maxCopies, 2, 'two copies of a repository unless told otherwise');
+        hc.allow('o/r');
+        const runWith = async (made, sha, pr, side) => {
+          const begun = made.start({ repo: 'o/r', sha, pr, side, paths: ['A.lean'] });
+          assert.strictEqual(begun.state, 'pending', 'a run was started');
+          while (made.status('o/r', sha, { pr, side }).state === 'pending') await tick(20);
+          assert.strictEqual(made.status('o/r', sha, { pr, side }).state, 'done', made.status('o/r', sha, { pr, side }).error);
+          await made.idle();
+          return copyIn(cache3);
+        };
+        const runFor = (sha, pr, side) => runWith(hc, sha, pr, side);
+        const contexts = () => copiesIn(cache3).map((copy) => copy.context).join(' ');
+        const ofPR7 = await runFor(commit, 7, 'head');
+        fs.writeFileSync(path.join(ofPR7, 'planted.olean'), 'from #7');
+        assert.strictEqual(await runFor(commit2, 7, 'head'), ofPR7, 'commits of one pull request share a copy');
+        // The base side: the commit's own copy, whichever pull request it is the base of. The
+        // pull request's copy stays for now: two are kept.
+        const ofBase = await runFor(commit, 7, 'base');
+        assert(ofBase !== ofPR7 && fs.existsSync(path.join(ofPR7, 'planted.olean')), 'a base commit gets a copy of its own, and the pull request keeps its');
+        assert(!fs.existsSync(path.join(ofBase, 'planted.olean')), 'without what the pull request left');
+        assert.strictEqual(contexts(), `commit:${commit} pr:7`);
+        assert.strictEqual(await runFor(commit, 8, 'base'), ofBase, 'the same commit as the base of another pull request: the same copy');
+        assert.strictEqual(await runFor(commit, null, null), ofBase, 'and outside any pull request');
+        assert.strictEqual(await runFor(commit, 9, null), ofBase, 'and when the side is not known');
+        assert.strictEqual(contexts(), `commit:${commit} pr:7`);
+        // A third context: the copy used longest ago goes. Another base commit shares nothing
+        // with the first (a base is a branch's tip, and whose branch is not known).
+        const ofBase2 = await runFor(commit2, 8, 'base');
+        assert(ofBase2 !== ofBase && !fs.existsSync(path.join(ofBase2, 'planted.olean')), 'another base commit gets another copy');
+        assert(!fs.existsSync(ofPR7) && fs.existsSync(ofBase), 'the copy used longest ago went, the other stayed');
+        assert.strictEqual(contexts(), `commit:${commit2} commit:${commit}`);
+        assert.strictEqual(fs.readdirSync(copy3).length, 2, 'two copies at most');
+        assert(!fs.existsSync(path.join(ofBase2, '.git', 'logs')), 'a cloned copy keeps no reflog, which would name whoever runs the helper');
+        assert(said3.some((message) => /Removing a copy of o\/r and its build \(it ran the code of pull request #7, and room is needed for that of commit [0-9a-f]{10}\)/.test(message)), said3.join('\n'));
+        // The pull request again: a fresh copy, with nothing of what its code had planted.
+        const ofPR7again = await runFor(commit2, 7, 'head');
+        assert(ofPR7again !== ofPR7 && !fs.existsSync(path.join(ofPR7again, 'planted.olean')));
+        assert(!fs.existsSync(ofBase) && fs.existsSync(ofBase2));
+        // Using a copy again makes it the one used last: the next to go is the other.
+        fs.writeFileSync(path.join(ofPR7again, 'planted.olean'), 'from #7');
+        assert.strictEqual(await runFor(commit2, null, null), ofBase2);
+        assert.strictEqual(contexts(), `commit:${commit2} pr:7`);
+        const ofPR8 = await runFor(commit2, 8, 'head');
+        assert(!fs.existsSync(ofPR7again) && fs.existsSync(ofBase2) && ofPR8 !== ofBase2, 'another pull request gets a new copy, in place of the one used longest ago');
+        assert(!fs.existsSync(path.join(ofPR8, 'planted.olean')) && !fs.existsSync(path.join(ofBase2, 'planted.olean')), 'what pull request 7 planted is in neither');
+        assert.strictEqual(contexts(), `pr:8 commit:${commit2}`);
+        // A folder that is there without being noted (a copy whose making was cut short) goes.
+        fs.mkdirSync(path.join(copy3, '0123456789ab', '.git'), { recursive: true });
+        assert.strictEqual(await runFor(commit2, 8, 'head'), ofPR8);
+        assert.deepStrictEqual(fs.readdirSync(copy3).sort(), [ofPR8, ofBase2].map((dir) => path.basename(dir)).sort());
+
+        // --- The same for results: kept and shown by where the commit is read. The attack this
+        // is for: pull request 7 runs code that plants files in its copy, then its head is moved
+        // to Z, the head of pull request 8 (or any other commit). The next run on 7 makes
+        // "results" for Z in that copy. They are 7's alone.
+        const Z = commit2;
+        const on7 = { pr: 7, side: 'head' };
+        const on8 = { pr: 8, side: 'head' };
+        const kept3 = (context, sha, file) => path.join(results(cache3), context, sha, `${file}.json`);
+        assert.strictEqual(hc.fileState('o/r', Z, 'A.lean', on7).error, 'This file is not inside a Lake project', 'what the run in 7 came to');
+        hc.start({ repo: 'o/r', sha: Z, pr: 10, side: 'head', paths: ['A.lean'] });
+        assert.strictEqual(hc.status('o/r', Z, { pr: 10, side: 'head' }).state, 'pending');
+        assert.strictEqual(hc.status('o/r', Z, { pr: 11, side: 'head' }).state, 'idle', 'a run is one context\'s: no other sees it');
+        assert.strictEqual(hc.fileState('o/r', Z, 'A.lean', { pr: 10, side: 'head' }).state, 'pending');
+        assert.strictEqual(hc.fileState('o/r', Z, 'A.lean', { pr: 11, side: 'head' }).state, 'missing');
+        assert.strictEqual(JSON.parse(hc.handle('GET', `/job?repo=o/r&sha=${Z}&pr=10&side=head`).body).state, 'pending');
+        assert.strictEqual(JSON.parse(hc.handle('GET', `/job?repo=o/r&sha=${Z}&pr=11&side=head`).body).state, 'idle');
+        assert.strictEqual(JSON.parse(hc.handle('GET', `/job?repo=o/r&sha=${Z}&pr=10&side=base`).body).state, 'done', 'the base side is the commit\'s own context, which ran above');
+        assert.strictEqual(JSON.parse(hc.handle('POST', '/file', { repo: 'o/r', sha: Z, pr: 11, side: 'head', path: 'A.lean' }).body).state, 'missing');
+        await hc.idle();
+        assert.strictEqual(hc.fileState('o/r', Z, 'A.lean', { pr: 10, side: 'head' }).state, 'error');
+        assert.strictEqual(hc.fileState('o/r', Z, 'A.lean', { pr: 11, side: 'head' }).state, 'missing', 'nor what it came to');
+        // The forged result, where a run in 7's copy puts it.
+        keep(kept3('pr-7', Z, 'A.lean'), Object.assign({}, data, { lean: 'forged' }));
+        assert.strictEqual(JSON.parse(hc.readData('o/r', Z, 'A.lean', on7)).lean, 'forged', 'shown on pull request 7');
+        assert.strictEqual(hc.start({ repo: 'o/r', sha: Z, pr: 7, side: 'head', paths: ['A.lean'] }).state, 'done', 'which has it, and runs nothing more');
+        for (const at of [on8, {}, { pr: 7, side: 'base' }, { pr: 8, side: 'base' }, { pr: 7 }]) {
+          assert.notStrictEqual(hc.fileState('o/r', Z, 'A.lean', at).state, 'ready', `not shown for ${JSON.stringify(at)}`);
+          assert.notStrictEqual(JSON.parse(hc.handle('POST', '/file', Object.assign({ repo: 'o/r', sha: Z, path: 'A.lean' }, at)).body).state, 'ready');
+        }
+        assert.throws(() => hc.readData('o/r', Z, 'A.lean', on8));
+        // Pull request 8 and the commit itself each run Lean for themselves, in their own copies.
+        assert.strictEqual(await runFor(Z, 8, 'head'), ofPR8);
+        const ofZ = await runFor(Z, null, null);
+        assert(ofZ !== ofPR8 && fs.existsSync(ofPR8) && !fs.existsSync(path.join(ofZ, 'planted.olean')));
+        assert.strictEqual(hc.fileState('o/r', Z, 'A.lean', on8).error, 'This file is not inside a Lake project');
+        // What ran for the commit alone is shown wherever the commit is, and saves the run there.
+        keep(kept3('commit', Z, 'A.lean'), Object.assign({}, data, { lean: 'its own' }));
+        for (const at of [{}, on7, on8, { pr: 8, side: 'base' }, { pr: 12, side: 'head' }]) {
+          assert.strictEqual(JSON.parse(hc.readData('o/r', Z, 'A.lean', at)).lean, 'its own', JSON.stringify(at));
+        }
+        assert.strictEqual(hc.start({ repo: 'o/r', sha: Z, pr: 12, side: 'head', paths: ['A.lean'] }).state, 'idle', 'nothing to run');
+        // A result an earlier version kept for the commit is not shown, and a run is made.
+        keep(path.join(cache3, 'data', `v${DATA_FORMAT_VERSION}`, 'o', 'r', commit, 'A.lean.json'), data);
+        assert.strictEqual(hc.fileState('o/r', commit, 'A.lean', on8).state, 'missing');
+        assert.strictEqual(hc.start({ repo: 'o/r', sha: commit, pr: null, paths: ['A.lean'] }).state, 'pending');
+        await hc.idle();
+        fs.rmSync(path.join(cache3, 'data'), { recursive: true, force: true });
+
+        // When the disk is too full for a build, the repository's other copies go first.
+        assert.strictEqual(copiesIn(cache3).length, 2);
+        const [newer, older] = copiesIn(cache3);
+        assert.strictEqual(await hc.makeRoom('o/r', newer.id, 100, () => null), null, 'nothing goes when the free space is not known');
+        assert.strictEqual(await hc.makeRoom('o/r', newer.id, 100, () => 100), 100, 'nor when there is room');
+        assert.strictEqual(fs.readdirSync(copy3).length, 2);
+        assert.strictEqual(await hc.makeRoom('o/r', newer.id, 100, () => (fs.existsSync(path.join(copy3, older.id)) ? 50 : 200)), 200);
+        assert.deepStrictEqual(fs.readdirSync(copy3), [newer.id]);
+        assert.deepStrictEqual(copiesIn(cache3), [newer]);
+        assert.strictEqual(await hc.makeRoom('o/r', newer.id, 100, () => 50), 50, 'the copy the run is in stays');
+        assert.deepStrictEqual(fs.readdirSync(copy3), [newer.id]);
+
+        // Stopping, the start of the next helper and `clean` take all of a repository's copies.
+        await runFor(commit, 7, 'head');
+        assert.strictEqual(fs.readdirSync(copy3).length, 2);
+        hc.shutdown();
+        assert.strictEqual(fs.readdirSync(copy3).length, 2, '--keep-builds keeps them');
+        const hd = helper.createHelper({ cacheDir: cache3, cloneBase, log: () => {} });
+        hd.allow('o/r');
+        assert.strictEqual(fs.readdirSync(copy3).length, 2, 'a running helper (this process) is noted as using them');
+        await runWith(hd, commit2, 7, 'head');
+        await runWith(hd, commit2, 8, 'head');
+        assert.strictEqual(fs.readdirSync(copy3).length, 2);
+        hd.shutdown();
+        assert(!fs.existsSync(copy3) && !fs.existsSync(stateOf(cache3, 'o/r')), 'stopping removes every copy, and what was noted');
+        const he = helper.createHelper({ cacheDir: cache3, cloneBase, keepBuilds: true, log: () => {} });
+        await runWith(he, commit2, 7, 'head');
+        await runWith(he, commit2, 8, 'head');
+        he.shutdown();
+        fs.writeFileSync(path.join(stateOf(cache3, 'o/r'), 'owner'), `${gone}\n`); // as if its helper had been killed
+        const swept = [];
+        helper.createHelper({ cacheDir: cache3, log: (message) => swept.push(message) }).shutdown();
+        assert(!fs.existsSync(copy3) && !fs.existsSync(stateOf(cache3, 'o/r')), 'copies no running helper uses go at start, all of them');
+        assert(swept.some((message) => message.includes('Removing the 2 copies of o/r and their builds')), swept.join('\n'));
+        const hf = helper.createHelper({ cacheDir: cache3, cloneBase, keepBuilds: true, log: () => {} });
+        await runWith(hf, commit2, 7, 'head');
+        await runWith(hf, commit2, 8, 'head');
+        assert.strictEqual(fs.readdirSync(copy3).length, 2);
+        hf.shutdown();
+        assert.strictEqual((await helper.cleanCache(cache3)).removed[0].what, 'copies of repositories with their builds');
+        assert(!fs.existsSync(path.join(cache3, 'repos')) && !fs.existsSync(path.join(cache3, 'state')));
+        // Unused for --tidy-after: all of them go.
+        const tidied = [];
+        const hg = helper.createHelper({ cacheDir: cache3, cloneBase, tidyMinutes: 0, copies: 3, log: (message) => tidied.push(message) });
+        hg.allow('o/r');
+        hg.start({ repo: 'o/r', sha: commit2, pr: 7, side: 'head', paths: ['A.lean'] });
+        hg.start({ repo: 'o/r', sha: commit2, pr: 8, side: 'head', paths: ['A.lean'] });
+        hg.start({ repo: 'o/r', sha: commit2, pr: null, paths: ['A.lean'] });
+        await hg.idle();
+        assert(!fs.existsSync(copy3), 'removed when the runs are over');
+        assert(tidied.some((message) => message.includes('Removing the 3 copies of o/r and their builds (its run is over)')), `--copies 3 keeps three: ${tidied.join(' | ')}`);
+        hg.shutdown();
+        // --copies 1: one at a time.
+        const h1 = helper.createHelper({ cacheDir: cache3, cloneBase, keepBuilds: true, copies: '1', log: () => {} });
+        const only7 = await runWith(h1, commit2, 7, 'head');
+        const only8 = await runWith(h1, commit2, 8, 'head');
+        assert(!fs.existsSync(only7) && fs.existsSync(only8));
+        assert.deepStrictEqual(fs.readdirSync(copy3), [path.basename(only8)]);
+        h1.shutdown();
+        for (const copies of [0, -1, 1.5, 'many']) {
+          assert.throws(() => helper.createHelper({ cacheDir: cache3, copies, log: () => {} }), /number of copies/);
+        }
+        fs.rmSync(copy3, { recursive: true, force: true });
+        fs.rmSync(stateOf(cache3, 'o/r'), { recursive: true, force: true });
 
         // --- The Lean of a run is resolved once, before the project's code runs. Lean, Lake and
         // elan are played by scripts: `lean-a` and `lean-b` are two installed Leans, each of whose
@@ -2312,8 +3861,7 @@ console.log("22. Testing real Lean data (the local helper)...");
 
         // No working sandbox on this system (the check's answer is given here, since the machine
         // the tests run on usually has one): a project's code is not run, and nothing is looked
-        // up or installed for it. `elan` and `lake` are stand-ins that note each call; the `lake`
-        // is in a folder laid out as a Lean installation (`bin/lake`, `lib/lean`) of its own.
+        // up or installed for it. `elan` and `lake` are stand-ins that note each call.
         const lakeOrigin = path.join(root, 'lake-origin');
         fs.mkdirSync(lakeOrigin);
         git(lakeOrigin, 'init', '--quiet');
@@ -2326,13 +3874,13 @@ console.log("22. Testing real Lean data (the local helper)...");
         git(root, 'clone', '--quiet', '--bare', lakeOrigin, path.join(root, 'remotes', 'o', 'p.git'));
         const stubBin = path.join(root, 'stub-bin');
         const stubCalls = path.join(root, 'stub-calls');
-        const standIn = path.join(root, 'stand-in-lean');
-        const standInLake = path.join(standIn, 'bin', 'lake');
         fs.mkdirSync(stubBin);
-        fs.mkdirSync(path.join(standIn, 'bin'), { recursive: true });
-        fs.mkdirSync(path.join(standIn, 'lib', 'lean'), { recursive: true });
-        fs.writeFileSync(standInLake, `#!/bin/sh\necho "lake $*" >> '${stubCalls}'\nexit 1\n`, { mode: 0o755 });
-        fs.writeFileSync(path.join(stubBin, 'elan'), `#!/bin/sh\necho "elan $*" >> '${stubCalls}'\ncase "$1" in toolchain) echo leanprover/lean4:v4.0.0 ;; which) echo '${standInLake}' ;; esac\n`, { mode: 0o755 });
+        // (The stand-in Lean is laid out as one is, `bin/lake` with `lib/lean` beside it.)
+        const stubLean = path.join(root, 'stand-in-lean');
+        fs.mkdirSync(path.join(stubLean, 'bin'), { recursive: true });
+        fs.mkdirSync(path.join(stubLean, 'lib', 'lean'), { recursive: true });
+        fs.writeFileSync(path.join(stubLean, 'bin', 'lake'), `#!/bin/sh\necho "lake $*" >> '${stubCalls}'\nexit 1\n`, { mode: 0o755 });
+        fs.writeFileSync(path.join(stubBin, 'elan'), `#!/bin/sh\necho "elan $*" >> '${stubCalls}'\ncase "$1" in toolchain) echo leanprover/lean4:v4.0.0 ;; which) echo '${path.join(stubLean, 'bin', 'lake')}' ;; esac\n`, { mode: 0o755 });
         const pathBefore = process.env.PATH;
         process.env.PATH = `${stubBin}${path.delimiter}${pathBefore}`;
         try {
@@ -2362,7 +3910,7 @@ console.log("22. Testing real Lean data (the local helper)...");
           // The one function that runs a project's command refuses by itself as well, whoever
           // calls it and whatever was checked before.
           const direct = helper.createHelper({ cacheDir: path.join(root, 'cache-lake'), log: () => {}, detectSandbox: async () => null });
-          await assert.rejects(direct.untrusted(standInLake, ['env', 'true'], { scratch: path.join(root, 'scratch-direct') }), /no working sandbox.*Lean is not run/);
+          await assert.rejects(direct.untrusted(path.join(stubLean, 'bin', 'lake'), ['env', 'true'], { scratch: path.join(root, 'scratch-direct') }), /no working sandbox.*Lean is not run/);
           assert(!fs.existsSync(stubCalls), 'the command was not run');
           direct.shutdown();
           // Until the check has answered, the helper says so to one who asks it directly, and
@@ -2387,6 +3935,48 @@ console.log("22. Testing real Lean data (the local helper)...");
           assert.strictEqual(asked.reported, 'off');
           assert(asked.calls.includes('elan which lake') && asked.calls.includes('lake env true'), asked.calls);
           assert(!/no working sandbox/.test(asked.status.error || ''), asked.status.error);
+        } finally {
+          process.env.PATH = pathBefore;
+        }
+
+        // The same refusal on the ways into a run that only this helper has: a pull request's
+        // own copy and its base side, and a linked checkout whose dependencies' builds a new
+        // copy takes. Whichever copy the run would use, nothing of the project is run in it.
+        fs.mkdirSync(path.join(lakeOrigin, '.lake', 'packages', 'dep'), { recursive: true });
+        fs.writeFileSync(path.join(lakeOrigin, '.lake', 'packages', 'dep', 'Dep.olean'), 'built');
+        // (This `lake` also says on its error output that it ran, which a sandbox does not stop.)
+        fs.writeFileSync(path.join(stubLean, 'bin', 'lake'), `#!/bin/sh\necho 'the stand-in lake ran' >&2\necho "lake $*" >> '${stubCalls}'\nexit 1\n`, { mode: 0o755 });
+        fs.rmSync(stubCalls, { force: true });
+        process.env.PATH = `${stubBin}${path.delimiter}${pathBefore}`;
+        try {
+          const runAt = async (options, at, linked) => {
+            const made = helper.createHelper(Object.assign({ cacheDir: path.join(root, 'cache-lake-at'), cloneBase, tidyMinutes: 0, log: () => {} }, options));
+            made.allow('o/p');
+            if (linked) made.link('o/p', lakeOrigin);
+            made.start(Object.assign({ repo: 'o/p', sha: lakeCommit, paths: ['P.lean'] }, at));
+            while (made.status('o/p', lakeCommit, at).state === 'pending') await tick(20);
+            await made.idle();
+            const status = made.status('o/p', lakeCommit, at);
+            made.shutdown();
+            return { status, calls: fs.existsSync(stubCalls) ? fs.readFileSync(stubCalls, 'utf8') : '' };
+          };
+          for (const linked of [false, true]) {
+            for (const at of [{ pr: 7, side: 'head' }, { pr: 7, side: 'base' }, { pr: null }]) {
+              const refused = await runAt({ detectSandbox: async () => null }, at, linked);
+              assert.strictEqual(refused.status.state, 'error', JSON.stringify(at));
+              assert(/no working sandbox.*Lean is not run/.test(refused.status.error), refused.status.error);
+              assert.strictEqual(refused.calls, '', `nothing was looked up or run for ${JSON.stringify(at)}${linked ? ', linked' : ''}`);
+            }
+          }
+          // With the real sandbox, where there is one, the same run reaches `lake`, confined:
+          // it runs, and cannot write outside its copy (its note of the call is not made). So
+          // the refusal above is what stands between a failed check and this command unconfined.
+          const real = await helper.createHelper({ cacheDir: path.join(root, 'cache-lake-at'), log: () => {} }).sandbox();
+          if (sandboxCheck(real === 'seatbelt', 'the helper found no macOS sandbox, so a run that reaches `lake` in it was not checked', `its check answered ${real}`)) {
+            const confined = await runAt({}, { pr: 7, side: 'head' }, true);
+            assert(confined.status.error.includes('the stand-in lake ran') && !/no working sandbox/.test(confined.status.error), confined.status.error);
+            assert(confined.calls.includes('elan which lake') && !/^lake /m.test(confined.calls), confined.calls);
+          }
         } finally {
           process.env.PATH = pathBefore;
         }
@@ -2418,14 +4008,21 @@ console.log("22. Testing real Lean data (the local helper)...");
               for (let i = 0; made.status('o/r', sha).state === 'pending'; i++) { assert(i < 1500, `still pending: ${heard.join(' | ')}`); await tick(20); }
               await made.idle();
             };
+            // With a clone base that carries credentials the helper does not start, before it
+            // asks anything of GitHub: no codespace is made, and no script is sent to one.
+            const ghCalls = () => (fs.existsSync(path.join(fakeDir, 'state.json')) ? fakeState().calls.length : 0);
+            const callsBeforeRefusal = ghCalls();
+            assert.throws(() => withCodespaces({ cloneBase: 'https://me:secret-token@mirror.example/' }), (error) => /--clone-base with a user name or password is not given to a codespace/.test(error.message) && !error.message.includes('secret-token'));
+            assert.strictEqual(ghCalls(), callsBeforeRefusal, 'gh was not called');
             const h7 = withCodespaces({});
             await h7.remote.check();
             assert.strictEqual(JSON.parse(h7.handle('GET', '/status').body).runs, 'codespaces');
             assert.strictEqual(JSON.parse(h.handle('GET', '/status').body).runs, 'here');
             // One file the codespace already has a result for, and one Lean can't process.
-            const there = path.join(thereHome, '.lean-lens', 'cache', 'data', `v${DATA_FORMAT_VERSION}`, 'o', 'r', commit, 'Sample.lean.json');
-            fs.mkdirSync(path.dirname(there), { recursive: true });
-            fs.writeFileSync(there, JSON.stringify(data));
+            const thereResults = results(path.join(thereHome, '.lean-lens', 'cache'));
+            keep(path.join(thereResults, 'commit', commit, 'Sample.lean.json'), data);
+            // (And one that an earlier version of the helper there kept: not served.)
+            keep(path.join(thereHome, '.lean-lens', 'cache', 'data', `v${DATA_FORMAT_VERSION}`, 'o', 'r', commit, 'A.lean.json'), data);
             const begun = h7.start({ repo: 'o/r', sha: commit, pr: 7, paths: ['A.lean', 'Sample.lean'] });
             assert.strictEqual(begun.state, 'pending', 'answered at once, before any codespace exists');
             await finish(h7, commit);
@@ -2443,24 +4040,48 @@ console.log("22. Testing real Lean data (the local helper)...");
             assert(heard.some((message) => message.includes('Creating a codespace for o/r')), heard.join(' | '));
             assert(heard.some((message) => message.includes('Setting up Lean in the codespace fake-1')) && heard.some((message) => message.includes('Done (2 files)')), heard.join(' | '));
             assert(!fs.existsSync(path.join(here, 'repos')), 'no copy of the repository on this machine');
+            // Where the commit is read goes along to the codespace, with the run and with every
+            // question about it, and the results are kept apart here as they are there. A result
+            // the helper there made among pull request 7's own commits is for 7 alone.
+            keep(path.join(thereResults, 'pr-7', commit, 'Relay.lean.json'), Object.assign({}, data, { lean: 'from #7 there' }));
+            const seven = { pr: 7, side: 'head' };
+            const eight = { pr: 8, side: 'head' };
+            h7.start({ repo: 'o/r', sha: commit, pr: 7, side: 'head', paths: ['Relay.lean', 'A.lean'] });
+            for (let i = 0; h7.status('o/r', commit, seven).state === 'pending'; i++) { assert(i < 1500, `still pending: ${heard.join(' | ')}`); await tick(20); }
+            await h7.idle();
+            assert.strictEqual(h7.fileState('o/r', commit, 'Relay.lean', seven).state, 'ready');
+            assert.strictEqual(JSON.parse(h7.readData('o/r', commit, 'Relay.lean', seven)).lean, 'from #7 there');
+            assert(fs.existsSync(path.join(results(here), 'pr-7', commit, 'Relay.lean.json')), 'kept here as pull request 7\'s');
+            assert.strictEqual(h7.fileState('o/r', commit, 'A.lean', seven).error, 'This file is not inside a Lake project', 'the run there was followed to its end');
+            assert.strictEqual(JSON.parse(fs.readFileSync(path.join(stateOf(path.join(thereHome, '.lean-lens', 'cache'), 'o/r'), 'copies.json'), 'utf8'))[0].context, 'pr:7', 'and ran in a copy for pull request 7');
+            assert.strictEqual(h7.fileState('o/r', commit, 'Relay.lean', eight).state, 'missing');
+            assert.strictEqual(h7.fileState('o/r', commit, 'Relay.lean').state, 'missing');
+            h7.start({ repo: 'o/r', sha: commit, pr: 8, side: 'head', paths: ['Relay.lean'] });
+            for (let i = 0; h7.status('o/r', commit, eight).state === 'pending'; i++) { assert(i < 1500, `still pending: ${heard.join(' | ')}`); await tick(20); }
+            await h7.idle();
+            assert.strictEqual(h7.fileState('o/r', commit, 'Relay.lean', eight).error, 'This file does not exist at that commit', 'pull request 8 gets its own run there, not 7\'s result');
+            h7.start({ repo: 'o/r', sha: commit, pr: 8, side: 'base', paths: ['Relay.lean'] });
+            await finish(h7, commit);
+            assert.strictEqual(h7.fileState('o/r', commit, 'Relay.lean').error, 'This file does not exist at that commit', 'and so does the commit on a base side');
+            assert(!fs.existsSync(path.join(results(here), 'commit', commit, 'Relay.lean.json')) && !fs.existsSync(path.join(results(here), 'pr-8')));
             const pid = therePid();
             assert(running(pid));
             // The infoview's requests go to the helper in the codespace too, and what it says
             // comes back: here, why Lean's server cannot open this file.
             const liveAsk = async (pathname, body) => JSON.parse((await h7.handle('POST', pathname, Object.assign({ repo: 'o/r', sha: commit }, body))).body);
-            assert.strictEqual((await liveAsk('/live/open', { path: 'A.lean' })).state, 'not_allowed', 'a repository is allowed here first, as for a run');
+            assert.strictEqual((await liveAsk('/v2/live/open', { path: 'A.lean' })).state, 'not_allowed', 'a repository is allowed here first, as for a run');
             h7.allow('o/r');
-            let relayed = await liveAsk('/live/open', { path: 'A.lean' });
+            let relayed = await liveAsk('/v2/live/open', { path: 'A.lean' });
             assert.strictEqual(relayed.state, 'preparing');
             const relayedId = relayed.session;
             for (let i = 0; relayed.state === 'preparing'; i++) {
               assert(i < 400, `the relayed session is still preparing: ${JSON.stringify(relayed)}`);
-              relayed = await liveAsk('/live/poll', { session: relayedId, rev: relayed.rev, wait: 200 });
+              relayed = await liveAsk('/v2/live/poll', { session: relayedId, rev: relayed.rev, wait: 200 });
             }
             assert.strictEqual(relayed.session, relayedId, 'under the name this helper gave it');
             assert.strictEqual(relayed.state, 'error');
             assert(/not inside a Lake project/.test(relayed.error), relayed.error);
-            assert.strictEqual((await liveAsk('/live/send', { session: relayedId, messages: [] })).state, 'closed');
+            assert.strictEqual((await liveAsk('/v2/live/send', { session: relayedId, messages: [] })).state, 'closed');
             // Stopping the helper stops the codespace.
             h7.shutdown();
             assert.strictEqual(fakeState().codespaces[0].state, 'Shutdown');
@@ -2518,7 +4139,7 @@ console.log("22. Testing real Lean data (the local helper)...");
             fake = fakeState();
             fake.codespaces.push({ name: 'mine', displayName: 'my own work', repository: 'o/r', state: 'Available' });
             fs.writeFileSync(path.join(fakeDir, 'state.json'), JSON.stringify(fake));
-            const spaces = cs.createCodespaces({ config: h10.config, save: () => {}, run: h10.remote.run, log: () => {}, gh: path.join(__dirname, 'fixtures', 'fake-gh.mjs') });
+            const spaces = cs.createCodespaces({ config: h10.config, update: h10.updateConfig, run: h10.remote.run, log: () => {}, gh: path.join(__dirname, 'fixtures', 'fake-gh.mjs') });
             assert.strictEqual((await spaces.ours()).map((space) => space.name).join(), 'fake-1');
             await spaces.remove('fake-1');
             assert.strictEqual(fakeState().codespaces.map((space) => space.name).join(), 'mine');
@@ -2846,7 +4467,7 @@ console.log("22. Testing real Lean data (the local helper)...");
               h16.start({ repo: 'o/r', sha: commit, pr: null, paths: ['A.lean'] });
               await finish(h16, commit);
               assert.strictEqual(h16.fileState('o/r', commit, 'A.lean').error, 'This file is not inside a Lake project');
-              assert(fs.existsSync(path.join(here, 'repos', 'o', 'r', 'A.lean')), 'its copy is on this machine');
+              assert(fs.existsSync(path.join(copyIn(here), 'A.lean')), 'its copy is on this machine');
               assert.strictEqual(fakeState().calls.filter((call) => call === 'codespace ssh').length, creations, 'and no codespace was touched');
               h16.shutdown();
               fs.rmSync(path.join(here, 'repos'), { recursive: true, force: true });
@@ -2879,22 +4500,49 @@ console.log("22. Testing real Lean data (the local helper)...");
     const calls = [];
     const redirectable = []; // requests to the helper that would follow a redirect
     let fileAnswer = { state: 'missing' };
+    // A helper as it answers (see `handle` in helper/lean-lens-helper.mjs), keeping what it was
+    // allowed and what it started. A `legacy` one is from before results were kept by where a
+    // commit is read (as on 0b1648d): it takes `/allow` and `/run`, ignores `pr` and `side`,
+    // checks the repository and commit before it looks at the route, and answers in the same
+    // form, without saying who it is.
+    const mockHelper = (legacy) => {
+      const helper = { legacy, allow: ['o/r'], started: [] };
+      const routes = legacy ? { allow: '/allow', run: '/run' } : { allow: '/v2/allow', run: '/v2/run' };
+      helper.answer = (pathname, body) => {
+        const json = (status, value) => ({ status, value: legacy ? value : Object.assign({ helper: 2 }, value) });
+        const request = body || {};
+        if (pathname === '/status') return json(200, { ok: true, name: 'lean-lens-helper', version: legacy ? 1 : 2, allow: helper.allow });
+        if (pathname === routes.allow) {
+          if (!helper.allow.includes(request.repo)) helper.allow.push(request.repo);
+          return json(200, { ok: true, allow: helper.allow });
+        }
+        if (!/^[\w.-]+\/[\w.-]+$/.test(request.repo || '') || !/^[0-9a-f]{40}$/.test(request.sha || '')) return json(400, { error: 'Bad repository or commit' });
+        if (legacy && !helper.allow.includes(request.repo)) return json(403, { state: 'not_allowed', repo: request.repo });
+        if (pathname === routes.run) {
+          helper.started.push(request);
+          return json(200, { state: 'pending', phase: 'queued', message: 'Waiting for the previous run', done: 0, total: 2 });
+        }
+        if (pathname === '/file') return json(200, request.path === 'Old.lean' ? { state: 'ready', data: { version: 1 } } : (helper.fileAnswer || fileAnswer));
+        return json(404, { error: 'Unknown request' });
+      };
+      return helper;
+    };
+    // The helpers by address, and something to do while the next request is under way.
+    const helpers = { '127.0.0.1:5326': mockHelper(false) };
+    let whileAsked = null;
     context.URL = URL;
     context.AbortController = AbortController;
     context.fetch = async (url, init = {}) => {
       const u = new URL(url);
-      if (u.host !== '127.0.0.1:5326') return { ok: false, status: 404, json: async () => null, text: async () => '' };
+      const helper = helpers[u.host]; // (the one listening when the request is made answers it)
+      if (!helper) throw new TypeError('Failed to fetch');
       const body = init.body ? JSON.parse(init.body) : null;
-      calls.push({ path: u.pathname, body });
+      calls.push({ host: u.host, path: u.pathname, body });
       if (init.redirect !== 'error') redirectable.push(u.pathname);
-      if ((init.headers || {})['X-Lean-Lens-Token'] !== 'tok') return { ok: false, status: 401, json: async () => ({ error: 'no' }) };
-      const answers = {
-        '/file': body && body.path === 'Old.lean' ? { state: 'ready', data: { version: 1 } } : fileAnswer,
-        '/run': { state: 'pending', phase: 'queued', message: 'Waiting for the previous run', done: 0, total: 2 },
-        '/allow': { ok: true, allow: ['o/r'] },
-        '/status': { ok: true, allow: ['o/r'] }
-      };
-      return { ok: true, status: 200, json: async () => answers[u.pathname] };
+      if (whileAsked) { const then = whileAsked; whileAsked = null; await then(); }
+      if ((init.headers || {})['X-Lean-Lens-Token'] !== (helper.token || 'tok')) return { ok: false, status: 401, json: async () => ({ error: 'no' }) };
+      const { status, value } = helper.answer(u.pathname, body);
+      return { ok: status >= 200 && status < 300, status, json: async () => value };
     };
     const settingsWith = (extra) => send({ action: 'SET_SETTINGS', settings: Object.assign({ enableHelper: true, helperUrl: 'http://127.0.0.1:5326', helperToken: 'tok' }, extra) });
     const fileRef = { owner: 'o', repo: 'r', pr: '7', sha: 'a'.repeat(40), side: 'right', path: 'Sample.lean', line: 4 };
@@ -2905,13 +4553,21 @@ console.log("22. Testing real Lean data (the local helper)...");
       assert.strictEqual(res.state, 'missing');
       assert.strictEqual(res.repo, 'o/r');
       assert.strictEqual(res.sha, 'a'.repeat(40));
-      assert.strictEqual(JSON.stringify(calls[0].body), JSON.stringify({ repo: 'o/r', sha: 'a'.repeat(40), path: 'Sample.lean' }));
+      assert.strictEqual(JSON.stringify(calls[0].body), JSON.stringify({ repo: 'o/r', sha: 'a'.repeat(40), pr: 7, side: 'head', path: 'Sample.lean' }), 'with where the commit is read');
       const run = await send({ action: 'HELPER_RUN', owner: 'o', repo: 'r', pr: '7', sha: 'a'.repeat(40), paths: ['Sample.lean', 'Other.lean'] });
       assert.strictEqual(run.state, 'pending');
-      assert.strictEqual(JSON.stringify(calls[calls.length - 1]), JSON.stringify({ path: '/run', body: { repo: 'o/r', sha: 'a'.repeat(40), pr: 7, paths: ['Sample.lean', 'Other.lean'] } }));
+      assert.strictEqual(JSON.stringify(calls[calls.length - 1]), JSON.stringify({ host: '127.0.0.1:5326', path: '/v2/run', body: { repo: 'o/r', sha: 'a'.repeat(40), pr: 7, paths: ['Sample.lean', 'Other.lean'] } }));
+      const allowFirst = calls.length;
       const allowed = await send({ action: 'HELPER_RUN', owner: 'o', repo: 'r', sha: 'a'.repeat(40), paths: ['Sample.lean'], allow: true });
       assert.strictEqual(allowed.state, 'pending');
-      assert.strictEqual(calls[calls.length - 2].path, '/allow', 'allowing comes first');
+      assert.deepStrictEqual(calls.slice(allowFirst).map((call) => call.path), ['/v2/allow', '/v2/run'], 'allowing comes first, and nothing else is asked');
+      // The page says which side of the pull request a run is for, and the helper is told.
+      for (const [side, told] of [['head', 'head'], ['base', 'base'], ['right', 'head'], ['left', 'base'], ['other', undefined]]) {
+        await send({ action: 'HELPER_RUN', owner: 'o', repo: 'r', pr: '7', side, sha: 'a'.repeat(40), paths: ['Sample.lean'] });
+        assert.strictEqual(JSON.stringify(calls[calls.length - 1].body), JSON.stringify({ repo: 'o/r', sha: 'a'.repeat(40), pr: 7, side: told, paths: ['Sample.lean'] }));
+      }
+      await send({ action: 'HELPER_RUN', owner: 'o', repo: 'r', side: 'head', sha: 'a'.repeat(40), paths: ['Sample.lean'] });
+      assert.strictEqual(JSON.stringify(calls[calls.length - 1].body), JSON.stringify({ repo: 'o/r', sha: 'a'.repeat(40), paths: ['Sample.lean'] }), 'no side without a pull request');
       fileAnswer = { state: 'ready', data };
       res = await hover();
       assert.strictEqual(res.state, 'ready', 'asked again after a run was started');
@@ -2921,10 +4577,94 @@ console.log("22. Testing real Lean data (the local helper)...");
       res = await hover({ fileRef: Object.assign({}, fileRef, { line: 5 }), column: col(5, 'unfold'), columnEnd: col(5, 'unfold') + 6, caret: col(5, 'unfold') });
       assert.strictEqual(res.goals.tactic, 'unfold double');
       assert.strictEqual(calls.length, before, 'a commit\'s file is fetched once');
+      // Once for each place it is read: what pull request 7's own side was given is not what
+      // another pull request, or a base side, is shown for the same commit and file.
+      res = await hover({ fileRef: Object.assign({}, fileRef, { pr: '8' }) });
+      assert.strictEqual(res.state, 'missing', 'pull request 8 is not shown what 7 was given');
+      assert.strictEqual(JSON.stringify(calls[calls.length - 1].body), JSON.stringify({ repo: 'o/r', sha: 'a'.repeat(40), pr: 8, side: 'head', path: 'Sample.lean' }));
+      res = await hover({ fileRef: Object.assign({}, fileRef, { side: 'left' }) });
+      assert.strictEqual(res.state, 'missing', 'nor is the base side');
+      assert.strictEqual(JSON.stringify(calls[calls.length - 1].body), JSON.stringify({ repo: 'o/r', sha: 'a'.repeat(40), pr: 7, side: 'base', path: 'Sample.lean' }));
+      const asked = calls.length;
+      res = await hover({ fileRef: Object.assign({}, fileRef, { pr: undefined }) });
+      assert.strictEqual(res.state, 'missing', 'nor the commit outside a pull request');
+      assert.strictEqual(calls.length, asked, 'which is the commit on its own, as a base side is: the answer just given');
+      assert.strictEqual((await send({ action: 'EXACT_STEPS', fileRef: Object.assign({}, fileRef, { line: 5 }), index: 0 })).steps.length > 0, true, 'the steps of a proof come from the same data');
+      const stepsBefore = calls.length;
+      await new Promise((resolve) => setTimeout(resolve, 1100)); // (a "not there yet" answer is asked for again after a second)
+      assert.strictEqual((await send({ action: 'EXACT_STEPS', fileRef: Object.assign({}, fileRef, { pr: '8', line: 5 }), index: 0 })).steps.length, 0, 'and are 7\'s alone too');
+      assert.strictEqual(JSON.stringify(calls[calls.length - 1].body), JSON.stringify({ repo: 'o/r', sha: 'a'.repeat(40), pr: 8, side: 'head', path: 'Sample.lean' }));
+      assert.strictEqual(calls.length, stepsBefore + 1);
+      assert.strictEqual((await hover()).state, 'ready', 'pull request 7 still has its own');
       res = await hover({ fileRef: Object.assign({}, fileRef, { path: 'Old.lean' }) });
       assert.strictEqual(res.state, 'error', 'data in another format is not used');
       assert.strictEqual((await send({ action: 'TEST_HELPER', url: 'http://127.0.0.1:5326', token: 'tok' })).success, true);
       assert.strictEqual((await send({ action: 'TEST_HELPER', url: 'http://127.0.0.1:5326', token: 'bad' })).state, 'unauthorized');
+      // The extension was updated and the helper was not: an older one is still running. What
+      // it has is one result for a commit, whichever pull request's code made it, and it runs
+      // code where it always did. Nothing it has is shown and nothing is started on it; the
+      // reader is told to replace it.
+      const current = helpers['127.0.0.1:5326'];
+      const legacy = helpers['127.0.0.1:5326'] = mockHelper(true);
+      fileAnswer = { state: 'ready', data };
+      const onLegacy = { fileRef: Object.assign({}, fileRef, { path: 'Legacy.lean' }) };
+      res = await hover(onLegacy);
+      assert.strictEqual(res.state, 'outdated', 'its result is not shown');
+      assert(!res.token && !res.data && !res.goals);
+      assert.strictEqual((await send({ action: 'EXACT_STEPS', fileRef: Object.assign({}, onLegacy.fileRef, { line: 5 }), index: 0 })).steps.length, 0);
+      fileAnswer = { state: 'missing' };
+      assert.strictEqual((await hover({ fileRef: Object.assign({}, fileRef, { path: 'LegacyMissing.lean' }) })).state, 'outdated', 'nor is "Run Lean" offered');
+      // It is asked to run and to allow where it has nothing to do so: it refuses (404 for a
+      // repository it allows, 403 for one it does not, 400 for an allowing, which has no
+      // commit), and does nothing.
+      for (const [repo, allow, asked] of [['r', false, ['/v2/run']], ['r', true, ['/v2/allow']], ['new', false, ['/v2/run']], ['new', true, ['/v2/allow']]]) {
+        const from = calls.length;
+        const refused = await send({ action: 'HELPER_RUN', owner: 'o', repo, pr: '7', side: 'head', sha: 'a'.repeat(40), paths: ['Legacy.lean'], allow });
+        assert.strictEqual(refused.state, 'outdated', `o/${repo}, allow: ${allow}`);
+        assert.deepStrictEqual(calls.slice(from).map((call) => call.path), asked);
+      }
+      assert.deepStrictEqual(legacy.allow, ['o/r'], 'it allowed nothing, which it would have done and kept');
+      assert.deepStrictEqual(legacy.started, [], 'and started nothing');
+      const tested = await send({ action: 'TEST_HELPER', url: 'http://127.0.0.1:5326', token: 'tok' });
+      assert.strictEqual(tested.success, false);
+      assert.strictEqual(tested.state, 'outdated', 'Test Connection says so');
+      // Replaced by the current helper: its answers are used, and the refusal was not kept.
+      helpers['127.0.0.1:5326'] = current;
+      fileAnswer = { state: 'ready', data };
+      assert.strictEqual((await send({ action: 'HELPER_RUN', owner: 'o', repo: 'r', pr: '7', side: 'head', sha: 'a'.repeat(40), paths: ['Legacy.lean'] })).state, 'pending');
+      assert.strictEqual((await hover(onLegacy)).state, 'ready');
+      const allowNow = calls.length;
+      assert.strictEqual((await send({ action: 'HELPER_RUN', owner: 'o', repo: 'r', pr: '7', side: 'head', sha: 'a'.repeat(40), paths: ['Legacy.lean'], allow: true })).state, 'pending');
+      assert.deepStrictEqual(calls.slice(allowNow).map((call) => call.path), ['/v2/allow', '/v2/run']);
+      // An older helper takes the address while a run is being asked for: the reader stopped
+      // this one and started the old one again, just after the first request of it. That an
+      // answer said `helper: 2` holds for that answer alone: what follows it is not anything
+      // the older helper can carry out either.
+      for (const [repo, allow] of [['r', false], ['swap', true]]) {
+        const swapped = mockHelper(true);
+        whileAsked = () => { helpers['127.0.0.1:5326'] = swapped; };
+        const raced = await send({ action: 'HELPER_RUN', owner: 'o', repo, pr: '7', side: 'head', sha: 'a'.repeat(40), paths: ['A.lean'], allow });
+        assert.deepStrictEqual(swapped.started, [], `the older helper started nothing (o/${repo}, allow: ${allow})`);
+        assert.deepStrictEqual(swapped.allow, ['o/r'], `and allowed nothing (o/${repo}, allow: ${allow})`);
+        assert.strictEqual(raced.state, allow ? 'outdated' : 'pending', JSON.stringify(raced));
+        helpers['127.0.0.1:5326'] = current;
+      }
+      // The options name another helper while the allowing is under way: the run goes to the
+      // helper that was allowed the repository, the one the options named at the click, and
+      // the other one is asked nothing (current or older).
+      for (const legacyOther of [false, true]) {
+        const other = helpers['127.0.0.1:5327'] = mockHelper(legacyOther);
+        const startedHere = current.started.length;
+        const from = calls.length;
+        whileAsked = () => settingsWith({ helperUrl: 'http://127.0.0.1:5327' });
+        const run = await send({ action: 'HELPER_RUN', owner: 'o', repo: 'r', pr: '7', side: 'head', sha: 'a'.repeat(40), paths: ['A.lean'], allow: true });
+        assert.deepStrictEqual(calls.slice(from).map((call) => `${call.host}${call.path}`), ['127.0.0.1:5326/v2/allow', '127.0.0.1:5326/v2/run'], `the run goes where the allowing went (the other helper ${legacyOther ? 'older' : 'current'})`);
+        assert.strictEqual(run.state, 'pending');
+        assert.strictEqual(current.started.length, startedHere + 1);
+        assert.deepStrictEqual([other.started, other.allow], [[], ['o/r']], 'the other helper was asked nothing');
+        await settingsWith({});
+        delete helpers['127.0.0.1:5327'];
+      }
       // The token goes only to a helper on this machine, and only the extension's pages see it.
       for (const url of ['https://evil.example:5326', 'http://127.0.0.1.evil.example:5326', 'http://192.168.1.2:5326', 'file:///x']) {
         assert.strictEqual((await send({ action: 'TEST_HELPER', url, token: 'tok' })).state, 'not_local', url);
@@ -3137,6 +4877,34 @@ console.log("22. Testing real Lean data (the local helper)...");
         assert.strictEqual((await settingsOf(startWorker({ local: none, idb: null, session: null }))).helperToken, '');
         assert.strictEqual((await startWorker({ local: {}, idb: {} })({ action: 'SET_SETTINGS', settings: { helperToken: 'kept' } })).helperKept, 'saved');
       }
+      // A result is the helper's that gave it. Helper A has one ready for a file; the options
+      // are switched to helper B, which has none: the first hover after that asks B, and shows
+      // what B says. The same for another token at the same address (another helper started
+      // on that port). Back to A, its result is asked for again.
+      {
+        const a = helpers['127.0.0.1:5326'];
+        const switched = { fileRef: Object.assign({}, fileRef, { path: 'Switched.lean' }) };
+        fileAnswer = { state: 'ready', data };
+        assert.strictEqual((await hover(switched)).state, 'ready', 'A has it');
+        const b = helpers['127.0.0.1:5327'] = mockHelper(false);
+        b.fileAnswer = { state: 'missing' };
+        await settingsWith({ helperUrl: 'http://127.0.0.1:5327' });
+        let from = calls.length;
+        assert.strictEqual((await hover(switched)).state, 'missing', 'B has nothing for it');
+        assert.deepStrictEqual(calls.slice(from).map((call) => `${call.host}${call.path}`), ['127.0.0.1:5327/file'], 'and was asked');
+        const c = helpers['127.0.0.1:5326'] = mockHelper(false);
+        Object.assign(c, { token: 'other', fileAnswer: { state: 'missing' } });
+        await settingsWith({ helperToken: 'other' });
+        from = calls.length;
+        assert.strictEqual((await hover(switched)).state, 'missing', 'nor does a helper with another token there');
+        assert.deepStrictEqual(calls.slice(from).map((call) => `${call.host}${call.path}`), ['127.0.0.1:5326/file']);
+        helpers['127.0.0.1:5326'] = a;
+        delete helpers['127.0.0.1:5327'];
+        await settingsWith({});
+        from = calls.length;
+        assert.strictEqual((await hover(switched)).state, 'ready', 'A again');
+        assert.deepStrictEqual(calls.slice(from).map((call) => `${call.host}${call.path}`), ['127.0.0.1:5326/file'], 'asked again');
+      }
       // Switched off: the helper is not contacted.
       await settingsWith({ enableHelper: false });
       const quiet = calls.length;
@@ -3308,6 +5076,8 @@ console.log("22. Testing real Lean data (the local helper)...");
     assert.strictEqual(view.helperStatus({ state: 'ready' }, false), null);
     assert.strictEqual(view.helperStatus({ state: 'not_allowed', repo: 'o/r' }, true).button, 'Allow and run');
     assert.strictEqual(view.helperStatus({ state: 'off' }, true), null);
+    const outdated = view.helperStatus({ state: 'outdated' }, true);
+    assert(/older than this extension/.test(outdated.text) && /Update it and start it again/.test(outdated.text) && !outdated.button, 'an older helper: what to do, and no button to run on it');
   })());
 }
 console.log("   ✓ Real Lean data verified (asynchronous checks follow).\n");
@@ -3553,14 +5323,22 @@ console.log("25. Testing the infoview...");
       };
       const h = helper.createHelper(options);
       made.push(h);
-      const ask = async (pathname, body, sha = first) => {
-        const answer = await h.handle('POST', pathname, Object.assign({ repo: 'o/r', sha }, body));
-        return Object.assign(JSON.parse(answer.body), { status: answer.status });
+      // (Read on pull request 5's own side unless said otherwise: in that pull request's copy.)
+      const PR = { pr: 5, side: 'head' };
+      const ask = async (pathname, body, sha = first, at = PR) => {
+        const answer = await h.handle('POST', pathname, Object.assign({ repo: 'o/r', sha }, at, body));
+        const parsed = JSON.parse(answer.body);
+        assert.strictEqual(parsed.helper, helper.HELPER_VERSION, `${pathname}: the answer says who gives it`);
+        return Object.assign(parsed, { status: answer.status });
       };
+      const urlPath = (uri) => decodeURIComponent(new URL(uri).pathname);
+      const noted = () => JSON.parse(fs.readFileSync(path.join(root, 'cache', 'state', helper.sha256('o/r').slice(0, 32), 'copies.json'), 'utf8'));
       assert.strictEqual(JSON.parse(h.handle('GET', '/status').body).live, live.LIVE_VERSION);
-      assert.strictEqual((await ask('/live/open', { path: 'A.lean' })).status, 403, 'only on a repository that is allowed');
+      assert.strictEqual((await ask('/v2/live/open', { path: 'A.lean' })).status, 403, 'only on a repository that is allowed');
+      // (Not at the routes without `/v2/`: a helper of version 1 had those, and ignored `side`.)
+      assert.strictEqual(h.handle('POST', '/live/open', { repo: 'o/r', sha: first, path: 'A.lean' }).status, 404);
       h.allow('o/r');
-      assert.strictEqual((await ask('/live/open', { path: '../A.lean' })).status, 400);
+      assert.strictEqual((await ask('/v2/live/open', { path: '../A.lean' })).status, 400);
 
       // What a session says, read as the page reads it: `until` picks the event waited for.
       const reader = (session, sha = first) => {
@@ -3569,7 +5347,7 @@ console.log("25. Testing the infoview...");
           for (let i = 0; i < 400; i++) {
             const hit = state.events.find(found);
             if (hit) return hit;
-            const answer = await ask('/live/poll', { session, after: state.after, rev: state.rev, wait: 100 }, sha);
+            const answer = await ask('/v2/live/poll', { session, after: state.after, rev: state.rev, wait: 100 }, sha);
             state.last = answer;
             state.rev = answer.rev;
             for (const event of answer.events) { state.after = event.seq; state.events.push(event); }
@@ -3579,14 +5357,16 @@ console.log("25. Testing the infoview...");
         };
         return state;
       };
-      const opened = await ask('/live/open', { path: 'A.lean' });
+      const opened = await ask('/v2/live/open', { path: 'A.lean' });
       assert.strictEqual(opened.state, 'preparing', 'answered at once');
       const page = reader(opened.session);
       const server = await page.until((e) => e.t === 'server', 'the server');
       assert.strictEqual(server.initialize.serverInfo.name, 'fake Lean');
       assert.strictEqual(server.initialize.hasWidgets, true, 'the server is told its client shows widgets');
       const doc = await page.until((e) => e.t === 'opened', 'the file');
-      const copy = path.join(root, 'cache', 'repos', 'o', 'r');
+      const copy = path.dirname(urlPath(doc.uri));
+      assert.strictEqual(path.dirname(copy), path.join(root, 'cache', 'repos', 'o', 'r'), 'in a copy of the repository');
+      assert.strictEqual(noted().find((one) => one.id === path.basename(copy)).context, 'pr:5', 'the pull request\'s own');
       assert.strictEqual(doc.uri, pathToFileURL(path.join(copy, 'A.lean')).href);
       assert.strictEqual(doc.dir, pathToFileURL(copy + path.sep).href);
       const diagnostics = await page.until((e) => e.t === 'lsp' && e.m.method === 'textDocument/publishDiagnostics', 'diagnostics');
@@ -3595,7 +5375,7 @@ console.log("25. Testing the infoview...");
       assert(!page.events.some((e) => e.t === 'lsp' && e.m.method === 'client/registerCapability'), 'what the server asks of its client is answered here');
 
       // The page's messages reach the server, and its answers come back. Not everything may be sent.
-      const sent = await ask('/live/send', { session: opened.session, messages: [
+      const sent = await ask('/v2/live/send', { session: opened.session, messages: [
         { id: 1, method: '$/lean/plainGoal', params: { textDocument: { uri: doc.uri }, position: { line: 0, character: 3 } } },
         { id: 2, method: 'textDocument/didOpen', params: { textDocument: { uri: 'file:///etc/passwd', text: '' } } },
         { id: 'h:1', method: '$/lean/plainGoal', params: {} },
@@ -3607,76 +5387,106 @@ console.log("25. Testing the infoview...");
       assert.strictEqual((await page.until((e) => e.t === 'lsp' && e.m.id === 2, 'a refusal')).m.error.code, -32601, 'documents are the helper\'s to open');
       // A poll waits for something to say, and answers when there is.
       const before = Date.now();
-      const waiting = ask('/live/poll', { session: opened.session, after: page.after, rev: page.rev, wait: 20000 });
-      await ask('/live/send', { session: opened.session, messages: [{ id: 3, method: '$/lean/rpc/connect', params: { uri: doc.uri } }] });
+      const waiting = ask('/v2/live/poll', { session: opened.session, after: page.after, rev: page.rev, wait: 20000 });
+      await ask('/v2/live/send', { session: opened.session, messages: [{ id: 3, method: '$/lean/rpc/connect', params: { uri: doc.uri } }] });
       const woken = await waiting;
       assert(Date.now() - before < 5000 && woken.events.some((e) => e.m && e.m.id === 3 && e.m.result.sessionId), JSON.stringify(woken));
       page.after = woken.events[woken.events.length - 1].seq;
-      assert.deepStrictEqual((await ask('/live/poll', { session: opened.session, after: page.after, rev: page.rev })).events, [], 'what was read is not sent again');
+      assert.deepStrictEqual((await ask('/v2/live/poll', { session: opened.session, after: page.after, rev: page.rev })).events, [], 'what was read is not sent again');
 
       // Another file, in the same session. A link out of the copy is not read.
-      const again = await ask('/live/open', { path: 'Sub/B.lean' });
+      const again = await ask('/v2/live/open', { path: 'Sub/B.lean' });
       assert.strictEqual(again.session, opened.session);
       assert.strictEqual((await page.until((e) => e.t === 'opened' && e.path === 'Sub/B.lean', 'the second file')).uri, pathToFileURL(path.join(copy, 'Sub', 'B.lean')).href);
-      await ask('/live/open', { path: 'Link.lean' });
+      await ask('/v2/live/open', { path: 'Link.lean' });
       assert.strictEqual((await page.until((e) => e.t === 'failed', 'a refusal')).error, 'This file is not a plain file of the repository');
-      await ask('/live/open', { path: 'Gone.lean' });
+      await ask('/v2/live/open', { path: 'Gone.lean' });
       assert.strictEqual((await page.until((e) => e.t === 'failed' && e.path === 'Gone.lean', 'a refusal')).error, 'This file does not exist at that commit');
       // Restarting a file closes and opens it.
       page.events.length = 0;
-      await ask('/live/open', { path: 'A.lean', restart: true });
+      await ask('/v2/live/open', { path: 'A.lean', restart: true });
       await page.until((e) => e.t === 'opened' && e.path === 'A.lean', 'the file again');
       assert.strictEqual(page.events.filter((e) => e.t === 'closed' || e.t === 'opened').map((e) => e.t).join(), 'closed,opened');
       assert(fs.existsSync(path.join(copy, 'A.lean')), 'the copy stays while the session lasts');
       // Four files stay open. A fifth closes the one used longest ago: here `Sub/B.lean`, as
       // `A.lean` was opened again after it.
       page.events.length = 0;
-      for (const name of ['C', 'D', 'E']) await ask('/live/open', { path: `${name}.lean` });
+      for (const name of ['C', 'D', 'E']) await ask('/v2/live/open', { path: `${name}.lean` });
       await page.until((e) => e.t === 'opened' && e.path === 'E.lean', 'the fifth file');
       assert.deepStrictEqual(page.events.filter((e) => e.t === 'closed').map((e) => e.path), ['Sub/B.lean']);
       assert.deepStrictEqual([...h.live.sessions.get('o/r').server.docs.keys()], ['A.lean', 'C.lean', 'D.lean', 'E.lean']);
 
-      // A run on another commit takes the copy: the server on this one stops first.
+      // A run of another commit outside the pull request is in a copy of its own: the server stays.
       h.start({ repo: 'o/r', sha: second, pr: null, paths: ['Gone.lean'] });
+      await h.idle();
+      assert.strictEqual(h.live.sessions.get('o/r').id, opened.session, 'a run in another copy leaves the server running');
+      assert.strictEqual(h.live.sessions.get('o/r').state, 'ready');
+      // A run on another commit of the pull request takes its copy: the server on this one stops first.
+      h.start({ repo: 'o/r', sha: second, pr: 5, side: 'head', paths: ['Gone.lean'] });
       assert.strictEqual(await page.until(() => false, 'the end'), null);
       assert.strictEqual(page.last.state, 'closed');
       assert(/another commit/.test(page.last.error), page.last.error);
       assert(page.events.some((e) => e.t === 'stopped'));
-      assert.strictEqual((await ask('/live/send', { session: opened.session, messages: [] })).state, 'closed');
+      assert.strictEqual((await ask('/v2/live/send', { session: opened.session, messages: [] })).state, 'closed');
       // A session on the other commit, which opening the first one again ends.
-      const other = await ask('/live/open', { path: 'A.lean' }, second);
+      const other = await ask('/v2/live/open', { path: 'A.lean' }, second);
       assert.notStrictEqual(other.session, opened.session);
       const otherPage = reader(other.session, second);
       assert.strictEqual((await otherPage.until((e) => e.t === 'lsp' && e.m.method === 'textDocument/publishDiagnostics', 'diagnostics')).m.params.diagnostics[0].message, 'read 31 characters');
-      const back = await ask('/live/open', { path: 'A.lean' });
+      const back = await ask('/v2/live/open', { path: 'A.lean' });
       assert.strictEqual(await otherPage.until(() => false, 'the end'), null);
       assert(/another commit/.test(otherPage.last.error), otherPage.last.error);
       // A server that stops says why, and the session is over.
       const backPage = reader(back.session);
       await backPage.until((e) => e.t === 'opened', 'the file');
-      await ask('/live/send', { session: back.session, messages: [{ method: 'crash' }] });
+      await ask('/v2/live/send', { session: back.session, messages: [{ method: 'crash' }] });
       assert.strictEqual(await backPage.until(() => false, 'the end'), null);
       assert.strictEqual(backPage.last.state, 'error');
       assert(/the server fell over/.test(backPage.last.error), backPage.last.error);
-      // Closing ends it, and the helper's stopping removes the copy.
-      const last = await ask('/live/open', { path: 'A.lean' });
-      await reader(last.session).until((e) => e.t === 'opened', 'the file');
-      assert.strictEqual((await ask('/live/close', { session: last.session })).state, 'closed');
-      assert.strictEqual((await ask('/live/poll', { session: last.session })).state, 'closed');
+      // The same commit read outside the pull request is another session, in the commit's own
+      // copy: the pull request's code has not run there.
+      const inPr = await ask('/v2/live/open', { path: 'A.lean' });
+      const inPrPage = reader(inPr.session);
+      await inPrPage.until((e) => e.t === 'opened', 'the file');
+      const last = await ask('/v2/live/open', { path: 'A.lean' }, first, {});
+      assert.notStrictEqual(last.session, inPr.session);
+      assert.strictEqual(await inPrPage.until(() => false, 'the end'), null);
+      assert(/elsewhere/.test(inPrPage.last.error), inPrPage.last.error);
+      const lastDoc = await reader(last.session).until((e) => e.t === 'opened', 'the file');
+      assert.notStrictEqual(path.dirname(urlPath(lastDoc.uri)), copy, 'not in the pull request\'s copy');
+      assert.strictEqual(noted().find((one) => one.id === path.basename(path.dirname(urlPath(lastDoc.uri)))).context, `commit:${first}`);
+      // Closing ends it, and the helper's stopping removes the copies.
+      assert.strictEqual((await ask('/v2/live/close', { session: last.session })).state, 'closed');
+      assert.strictEqual((await ask('/v2/live/poll', { session: last.session })).state, 'closed');
       assert.strictEqual(h.live.sessions.size, 0);
       await h.idle();
       h.shutdown();
-      assert(!fs.existsSync(copy), 'stopping removes the copy');
+      assert(!fs.existsSync(path.dirname(copy)), 'stopping removes the copies');
 
       // A session nobody reads any more ends by itself, and one nothing is asked of.
       const h2 = helper.createHelper(Object.assign({}, options, { liveGoneMs: 60 }));
       made.push(h2);
-      const left = JSON.parse((await h2.handle('POST', '/live/open', { repo: 'o/r', sha: first, path: 'A.lean' })).body);
+      const left = JSON.parse((await h2.handle('POST', '/v2/live/open', { repo: 'o/r', sha: first, path: 'A.lean' })).body);
       for (let i = 0; h2.live.sessions.size && i < 400; i++) await tick(20);
-      const gone = JSON.parse((await h2.handle('POST', '/live/poll', { repo: 'o/r', sha: first, session: left.session })).body);
+      const gone = JSON.parse((await h2.handle('POST', '/v2/live/poll', { repo: 'o/r', sha: first, session: left.session })).body);
       assert.strictEqual(gone.state, 'closed');
       assert.strictEqual(gone.error, 'The page is no longer open');
       h2.shutdown();
+
+      // With room for one copy, a run elsewhere removes the session's: its server stops first.
+      const h3 = helper.createHelper(Object.assign({}, options, { copies: 1 }));
+      made.push(h3);
+      const ask3 = async (pathname, body) => JSON.parse((await h3.handle('POST', pathname, Object.assign({ repo: 'o/r', sha: first, pr: 5, side: 'head' }, body))).body);
+      const s3 = await ask3('/v2/live/open', { path: 'A.lean' });
+      let said3 = s3;
+      for (let i = 0; said3.state !== 'ready'; i++) { assert(i < 400, JSON.stringify(said3)); await tick(20); said3 = await ask3('/v2/live/poll', { session: s3.session }); }
+      h3.start({ repo: 'o/r', sha: second, pr: null, paths: ['Gone.lean'] });
+      await h3.idle();
+      said3 = await ask3('/v2/live/poll', { session: s3.session });
+      assert.strictEqual(said3.state, 'closed');
+      assert(/copy of the repository was removed/.test(said3.error), said3.error);
+      assert.deepStrictEqual(noted().map((one) => one.context), [`commit:${second}`]);
+      h3.shutdown();
     } finally {
       for (const h of made) { try { h.shutdown(); } catch (err) { /* stopped already */ } }
       fs.rmSync(root, { recursive: true, force: true });
@@ -3710,10 +5520,10 @@ console.log("25. Testing the infoview...");
     const editor = new Editor({
       request: (pathname, body) => {
         asked.push([pathname, body]);
-        if (pathname === '/allow') { allowed = true; return Promise.resolve({ ok: true }); }
-        if (pathname === '/live/open') return Promise.resolve(allowed ? { session: 's1', state: 'preparing', message: 'Cloning', rev: 0 } : { state: 'not_allowed', repo: body.repo });
-        if (pathname === '/live/poll') return polls.length ? Promise.resolve(polls.shift()) : new Promise((resolve) => { pollWaiting = resolve; });
-        if (pathname === '/live/send') return Promise.resolve({ sent: body.messages.length });
+        if (pathname === '/v2/allow') { allowed = true; return Promise.resolve({ ok: true }); }
+        if (pathname === '/v2/live/open') return Promise.resolve(allowed ? { session: 's1', state: 'preparing', message: 'Cloning', rev: 0 } : { state: 'not_allowed', repo: body.repo });
+        if (pathname === '/v2/live/poll') return polls.length ? Promise.resolve(polls.shift()) : new Promise((resolve) => { pollWaiting = resolve; });
+        if (pathname === '/v2/live/send') return Promise.resolve({ sent: body.messages.length });
         return Promise.resolve({ state: 'closed' });
       },
       frame: { create: (onMessage, onReady) => { fromFrame = onMessage; frameLoaded = onReady; }, destroy: () => { fromFrame = null; }, post: (message) => toFrame.push(message) },
@@ -3738,7 +5548,7 @@ console.log("25. Testing the infoview...");
     assert.strictEqual(shown.button.label, 'Allow o/r and start Lean');
     assert.strictEqual(shown.button.allow, true);
     await editor.start(true);
-    assert.deepStrictEqual(asked.filter(([p]) => p !== '/live/poll').map(([p]) => p), ['/live/open', '/allow', '/live/open']);
+    assert.deepStrictEqual(asked.filter(([p]) => p !== '/v2/live/poll').map(([p]) => p), ['/v2/live/open', '/v2/allow', '/v2/live/open']);
     assert.strictEqual(asked[2][1].path, 'Sub/B.lean');
     assert.strictEqual(shown.dot, 'busy');
     assert.strictEqual(shown.intro, 'Cloning');
@@ -3766,7 +5576,7 @@ console.log("25. Testing the infoview...");
     toFrame.length = 0;
     editor.setCursor({ repo: 'o/r', sha, pr: '7', path: 'A.lean', line: 0, character: 5 });
     await settle();
-    assert.deepStrictEqual(asked[asked.length - 1][0] === '/live/open' ? asked[asked.length - 1][1].path : asked.filter(([p]) => p === '/live/open').pop()[1].path, 'A.lean');
+    assert.deepStrictEqual(asked[asked.length - 1][0] === '/v2/live/open' ? asked[asked.length - 1][1].path : asked.filter(([p]) => p === '/v2/live/open').pop()[1].path, 'A.lean');
     assert.strictEqual(toFrame.length, 0, 'the cursor waits for its file');
     answerPoll({ session: 's1', state: 'ready', rev: 1, events: [{ seq: 4, t: 'opened', path: 'A.lean', uri: `${dir}A.lean`, dir }] });
     await settle();
@@ -3776,7 +5586,7 @@ console.log("25. Testing the infoview...");
     toFrame.length = 0;
     fromFrame({ call: 2, method: 'sendClientRequest', args: [uri, '$/lean/plainGoal', { position: { line: 1, character: 1 } }] });
     await settle();
-    const sentMessages = asked.filter(([p]) => p === '/live/send').pop()[1].messages;
+    const sentMessages = asked.filter(([p]) => p === '/v2/live/send').pop()[1].messages;
     assert.strictEqual(sentMessages[0].method, '$/lean/plainGoal');
     answerPoll({ session: 's1', state: 'ready', rev: 1, events: [{ seq: 5, t: 'lsp', m: { id: sentMessages[0].id, result: { goals: ['⊢ True'] } } }] });
     await settle();
@@ -3785,7 +5595,7 @@ console.log("25. Testing the infoview...");
     toFrame.length = 0;
     fromFrame({ call: 3, method: 'createRpcSession', args: [uri] });
     await settle();
-    const connect = asked.filter(([p]) => p === '/live/send').pop()[1].messages[0];
+    const connect = asked.filter(([p]) => p === '/v2/live/send').pop()[1].messages[0];
     assert.strictEqual(connect.method, '$/lean/rpc/connect');
     answerPoll({ session: 's1', state: 'ready', rev: 1, events: [{ seq: 6, t: 'lsp', m: { id: connect.id, result: { sessionId: '42' } } }] });
     await settle();
@@ -3804,7 +5614,7 @@ console.log("25. Testing the infoview...");
     assert.strictEqual(toFrame[0].error.code, -32603, 'the editor does only what it knows');
     // The page moves to another commit: Lean is stopped there.
     editor.setPage({ repo: 'o/r', sha: 'b'.repeat(40), pr: '7', current: 'A.lean' });
-    assert.strictEqual(asked[asked.length - 1][0], '/live/close');
+    assert.strictEqual(asked[asked.length - 1][0], '/v2/live/close');
     assert.strictEqual(fromFrame, null, 'and the infoview goes with it');
     assert.strictEqual(shown.button.label, 'Start Lean again');
     // Without the files from NPM there is nothing to start.
@@ -4087,6 +5897,11 @@ console.log("26. Testing hovers in the infoview's panel...");
 
 Promise.all(asyncChecks).then(() => {
   console.log("   ✓ Rewrite replay verified.\n");
+  if (notRun.length) {
+    console.log(`   ! NOT RUN (${notRun.length}), for want of a working sandbox here. LEAN_LENS_REQUIRE_SANDBOX=1 makes each a failure:`);
+    for (const what of notRun) console.log(`     - ${what}`);
+    console.log('');
+  }
   console.log("==================================================");
   console.log("  ALL TESTS PASSED SUCCESSFULLY (100% OK)");
   console.log("==================================================");

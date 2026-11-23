@@ -307,6 +307,8 @@ function setSettings(settings) {
   return inTurn(async () => {
     const helper = pick(settings, HELPER_SETTINGS);
     const kept = Object.keys(helper).length ? await writeHelperSettings(helper) : undefined;
+    // (What the helper said is the helper's: see `exactCache`.)
+    if (Object.keys(helper).length) exactCache.clear();
     // (What `chrome.storage.local` has for the helper stays as it is: see `settleEarlier`.)
     const stored = await inArea(chrome.storage.local, 'get', [SETTINGS_KEY]).catch(() => ({}));
     await inArea(chrome.storage.local, 'set', { [SETTINGS_KEY]: Object.assign(without(settings, HELPER_SETTINGS), pick(stored[SETTINGS_KEY], HELPER_SETTINGS)) }).catch(() => {});
@@ -1580,6 +1582,17 @@ async function handleLookupToken(token, subToken, fileRef, contextText, tacticPo
 // ---------------------------------------------------------------------------------------------
 // The local helper: real Lean, run on this machine (helper/lean-lens-helper.mjs).
 
+// The helper this extension works with: one that keeps results, and the copies code runs in,
+// by where a commit is read (`readAt`). An older one takes the same requests, ignores `pr` and
+// `side`, and answers in the same form: with results any pull request's code could have shaped,
+// from a sandbox that has since been tightened. So every answer has to say which helper gave it
+// (`helper`, its HELPER_VERSION), and one that does not, or names an older one, is not used.
+// What would change something there, allowing a repository or starting a run, goes to a route
+// an older helper does not have (`/v2/…`): it answers without saying who it is, and does
+// nothing. Asking it who it is first would not do: by the next request another helper may be
+// listening at that address.
+const HELPER_NEEDED = 2;
+
 /**
  * The helper's address, when it is one on this machine (the hosts the manifest grants), or null.
  * The helper only ever listens there, and the token goes with every request: an address
@@ -1592,11 +1605,15 @@ function localHelperUrl(url) {
 }
 
 /**
- * One request to the helper. Resolves to its JSON answer, or to `{state}` when there is none:
+ * One request to the helper, at the address and with the token of `settings`: those an
+ * operation of several requests read once, so that all of them go to the same helper (the
+ * reader may change the options in between). Resolves to its JSON answer, or to `{state}` when
+ * there is none:
  * 'off' (not set up), 'not_local' (its address is not on this machine), 'offline' (not
  * running), 'unauthorized' (wrong token), 'not_allowed' (the repository is not allowed yet),
- * 'error'; and to `{state: missing}` when the helper does not know the request at all, if
- * `missing` is given.
+ * 'outdated' (an older helper: its answer, whatever its status, is dropped), 'error'; and to
+ * `{state: missing}`, if `missing` is given, when the helper does not know the request at all
+ * (an older helper's answer counts as that too).
  */
 async function helperRequest(path, { body, settings, timeout = 6000, missing = null } = {}) {
   const s = settings || await getSettings();
@@ -1617,9 +1634,13 @@ async function helperRequest(path, { body, settings, timeout = 6000, missing = n
     });
     if (res.status === 401) return { state: 'unauthorized' };
     const json = await res.json().catch(() => null);
-    if (res.status === 403) return { state: 'not_allowed', repo: json && json.repo };
+    if (!json) return { state: 'error', error: `The helper answered ${res.status}` };
+    // (Before the status: an older helper asked at a route it lacks refuses with 404, or with
+    // 403 or 400 when the repository or commit given does not suit it.)
+    if (!(Number(json.helper) >= HELPER_NEEDED)) return { state: missing || 'outdated' };
+    if (res.status === 403) return { state: 'not_allowed', repo: json.repo };
     if (res.status === 404 && missing) return { state: missing };
-    if (!res.ok || !json) return { state: 'error', error: (json && json.error) || `The helper answered ${res.status}` };
+    if (!res.ok) return { state: 'error', error: json.error || `The helper answered ${res.status}` };
     return json;
   } catch (err) {
     return { state: 'offline' };
@@ -1629,8 +1650,30 @@ async function helperRequest(path, { body, settings, timeout = 6000, missing = n
 }
 
 // What the helper said about a file: its data once Lean has run, else a short-lived state.
-const exactCache = new Map(); // owner/repo@sha:path → { until, value: Promise<{state, data?, …}> }
+// Kept by where the file is read as well as by commit (see `readAt`): the helper may have one
+// result for a commit on a pull request's own side and another elsewhere. And by which helper
+// said it (`helperKey`): another helper, at another address or with another token, has results
+// of its own, and none of the first one's is shown for it. (The entries are also forgotten
+// whenever the helper's settings are saved: see `setSettings`.)
+const exactCache = new Map(); // helper, owner/repo@sha, where it is read, path → { until, value: Promise<{state, data?, …}> }
 const EXACT_FILES_KEPT = 40;
+
+/** A short hash of a text (cyrb53), so that a cache's keys name a token without holding it. */
+function shortHash(text) {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 2654435761);
+    h2 = Math.imul(h2 ^ c, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+
+/** Which helper `settings` name: its address and (a hash of) its token. */
+const helperKey = (settings) => `${settings.helperUrl || ''}\u0000${shortHash(String(settings.helperToken || ''))}`;
 
 async function commitOf(fileRef) {
   if (fileRef.sha) return fileRef.sha;
@@ -1639,19 +1682,35 @@ async function commitOf(fileRef) {
   return rev && (fileRef.side === 'left' ? rev.base : rev.head);
 }
 
-function exactFile(repo, sha, path) {
-  const key = `${repo}@${sha}:${path}`;
+/**
+ * Where a commit is being read, as the helper is told with every request about it: the pull
+ * request, and which side of it ('head', its own commits, or 'base', what it is compared with).
+ * `ref` is a file reference of the page (`side` 'left' or 'right') or a request naming the side
+ * itself. The helper keeps the results of a pull request's own side for that pull request
+ * alone: its code ran where they were made, and could have shaped them.
+ */
+function readAt(ref) {
+  const pr = ref && Number.isSafeInteger(Number(ref.pr)) && Number(ref.pr) > 0 ? Number(ref.pr) : undefined;
+  const side = !pr ? undefined
+    : ref.side === 'left' || ref.side === 'base' ? 'base'
+      : ref.side === 'right' || ref.side === 'head' ? 'head' : undefined;
+  return { pr, side };
+}
+
+function exactFile(repo, sha, path, at, settings) {
+  const key = `${helperKey(settings)}\u0000${repo}@${sha}\u0000${at.side === 'head' ? `pr:${at.pr}` : 'commit'}\u0000${path}`;
   const cached = exactCache.get(key);
   if (cached && (cached.until === Infinity || cached.until > Date.now())) return cached.value;
   const entry = { until: Date.now() + 1000, value: null };
-  entry.value = helperRequest('/file', { body: { repo, sha, path }, timeout: 15000 }).then((res) => {
+  entry.value = helperRequest('/file', { body: { repo, sha, pr: at.pr, side: at.side, path }, settings, timeout: 15000 }).then((res) => {
     if (res.state === 'ready' && res.data && self.LeanLensExact && res.data.version === self.LeanLensExact.FORMAT_VERSION) {
       entry.until = Infinity; // a commit's file never changes
       return res;
     }
     if (res.state === 'ready') return { state: 'error', error: 'The helper and the extension are different versions' };
-    // Not there yet: ask again soon, but not on every mouse move. A stopped helper is asked rarely.
-    entry.until = Date.now() + (res.state === 'offline' || res.state === 'off' ? 8000 : 1000);
+    // Not there yet: ask again soon, but not on every mouse move. A stopped helper is asked
+    // rarely, and so is an older one (until it is replaced).
+    entry.until = Date.now() + (res.state === 'offline' || res.state === 'off' || res.state === 'outdated' ? 8000 : 1000);
     return res;
   });
   if (exactCache.size >= EXACT_FILES_KEPT) exactCache.delete(exactCache.keys().next().value);
@@ -1668,7 +1727,7 @@ async function exactHover(request) {
   const sha = await commitOf(fileRef);
   if (!sha) return { state: 'off' };
   const repo = `${fileRef.owner}/${fileRef.repo}`;
-  const file = await exactFile(repo, sha, fileRef.path);
+  const file = await exactFile(repo, sha, fileRef.path, readAt(fileRef), settings);
   if (file.state !== 'ready') return Object.assign({}, file, { repo, sha, data: undefined });
   queryStats.leanHits++;
   return Object.assign({ state: 'ready', repo, sha },
@@ -1739,9 +1798,10 @@ async function declWhere(fileRef) {
 async function exactSteps(request) {
   const fileRef = request.fileRef;
   if (!fileRef || !fileRef.path || !self.LeanLensExact || typeof request.index !== 'number') return { steps: [] };
+  const settings = await getSettings();
   const sha = await commitOf(fileRef);
   if (!sha) return { steps: [] };
-  const file = await exactFile(`${fileRef.owner}/${fileRef.repo}`, sha, fileRef.path);
+  const file = await exactFile(`${fileRef.owner}/${fileRef.repo}`, sha, fileRef.path, readAt(fileRef), settings);
   if (file.state !== 'ready') return { steps: [] };
   const exact = self.LeanLensExact;
   return {
@@ -1755,11 +1815,16 @@ async function helperRun(request) {
   const sha = request.sha || await commitOf(request);
   if (!sha) return { state: 'error', error: 'This page does not say which commit it shows' };
   const repo = `${request.owner}/${request.repo}`;
+  // (At routes an older helper lacks, as it would start the run and run the code where it
+  // always did: see HELPER_NEEDED. Both requests go to the helper the options named when the
+  // click came: the one that was allowed the repository is the one asked to run it.)
+  const settings = await getSettings();
   if (request.allow) {
-    const allowed = await helperRequest('/allow', { body: { repo } });
-    if (!allowed.ok) return allowed;
+    const allowed = await helperRequest('/v2/allow', { body: { repo }, settings });
+    if (!allowed.ok) return Object.assign({ repo, sha }, allowed);
   }
-  const res = await helperRequest('/run', { body: { repo, sha, pr: request.pr ? Number(request.pr) : undefined, paths: request.paths } });
+  const at = readAt(request);
+  const res = await helperRequest('/v2/run', { body: { repo, sha, pr: at.pr, side: at.side, paths: request.paths }, settings });
   // Forget "not there yet" answers, so the next hover asks again.
   for (const [key, entry] of exactCache) if (entry.until !== Infinity) exactCache.delete(key);
   return Object.assign({ repo, sha }, res);
@@ -1771,7 +1836,7 @@ async function helperRun(request) {
  * itself: allowing a repository is its button's doing, and not something a page's content script
  * may ask for.
  */
-const PANEL_REQUESTS = new Set(['/allow', '/live/open', '/live/poll', '/live/send', '/live/close']);
+const PANEL_REQUESTS = new Set(['/v2/allow', '/v2/live/open', '/v2/live/poll', '/v2/live/send', '/v2/live/close']);
 function helperForPanel(request, sender) {
   const panel = chrome.runtime.getURL('infoview/host.html');
   const from = (sender && sender.url) || '';

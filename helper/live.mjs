@@ -4,8 +4,13 @@
 // a running Lean server: it asks for the goals at the cursor, and Lean answers as it elaborates.
 // So for a commit the reader has started Lean on, the helper runs `lake serve` in the commit's
 // copy, opens there the files the reader clicks in, and passes messages both ways. A session is
-// that server with its open files. The extension sends it messages with `/live/send` and reads
-// what Lean says with `/live/poll`, which waits until there is something to read.
+// that server with its open files. The extension sends it messages with `/v2/live/send` and
+// reads what Lean says with `/v2/live/poll`, which waits until there is something to read.
+//
+// Which copy that is depends on where the commit is read, as for a run (the helper's
+// `contextOf`): a pull request's own commits in that pull request's copy, any other commit in
+// a copy of its own. A session is for one commit in one context, and what it shows comes from
+// that copy alone.
 //
 // The server runs the project's code, like any run of Lean here: in the sandbox, on a
 // repository the reader has allowed, and never before the reader asked for it. The files it
@@ -20,13 +25,13 @@ export const LIVE_VERSION = 1;
 // Files a session keeps open at once. Each has a Lean process of its own, with its imports in
 // memory (some gigabytes for a Mathlib file): the one opened longest ago is closed for a new one.
 const MAX_OPEN = 4;
-// How long `/live/poll` waits for something to say.
+// How long `/v2/live/poll` waits for something to say.
 const POLL_MAX_MS = 25 * 1000;
 // A session nobody reads any more (the page was closed) ends after this long.
 const GONE_MS = 3 * 60 * 1000;
 // What Lean said and the page has not read yet. More than this and the page has stopped reading.
 const UNREAD_MAX_BYTES = 96 * 1024 * 1024;
-// What one answer to `/live/poll` carries at most.
+// What one answer to `/v2/live/poll` carries at most.
 const ANSWER_MAX_BYTES = 4 * 1024 * 1024;
 const START_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -64,18 +69,18 @@ export function lspFrame(message) {
 }
 
 /**
- * @param {object} deps What the helper does for a session, each for a `job` (`{repo, sha, pr}`
- *   with `say`, `progress` and `note`, as a run has):
+ * @param {object} deps What the helper does for a session, each for a `job` (`{repo, sha, pr,
+ *   side, context}` with `say`, `progress` and `note`, as a run has):
  *   `begin(job)`: the repository is in use. `checkout(job)`: its copy is at the commit
  *   (sets `job.dir`). `project(job, rootDir)`: the Lake project in that folder of the copy is
  *   ready to run: `{root, rootDir, …}`. `serve(job, project)`: `lake serve` started there, as a
  *   child process with pipes. `stop(child)`. `lakeRootFor(dir, file)`. `finish(job)`: the
  *   session is over.
  *   `quietMs`: a session nothing was asked of for this long ends (0: never).
- * @returns `{open, poll, send, close, release, shutdown, sessions}`
+ * @returns `{open, poll, send, close, release, leave, shutdown, sessions}`
  */
 export function createLive({ deps, log = () => {}, quietMs = 0, goneMs = GONE_MS, maxOpen = MAX_OPEN, pollMaxMs = POLL_MAX_MS, tickMs = 5000 }) {
-  const sessions = new Map(); // repo → its session (one server for each repository: one copy)
+  const sessions = new Map(); // repo → its session (one server for each repository)
   const byId = new Map();
   const gone = new Map(); // id → how a session that is over ended, for the page that still asks
 
@@ -283,23 +288,27 @@ export function createLive({ deps, log = () => {}, quietMs = 0, goneMs = GONE_MS
     Promise.resolve().then(() => deps.finish(session.job)).catch(() => { /* its scratch files go at the next start */ });
   }
 
-  /** Open a file of a commit, starting a session on that commit if there is none. */
-  function open({ repo, sha, pr = null, path: file, restart = false }) {
+  /**
+   * Open a file of a commit, starting a session on that commit if there is none. `context` is
+   * where the commit is read (the helper's `contextOf`, from `pr` and `side`): a session on the
+   * same commit read elsewhere is another one, in another copy.
+   */
+  function open({ repo, sha, pr = null, side = null, context = null, path: file, restart = false }) {
     let session = sessions.get(repo);
-    if (session && session.sha !== sha) {
-      end(session, 'closed', 'Lean was started on another commit of this repository');
+    if (session && (session.sha !== sha || session.context !== context)) {
+      end(session, 'closed', session.sha !== sha ? 'Lean was started on another commit of this repository' : 'Lean was started on this commit elsewhere (another pull request, or outside one)');
       session = null;
     }
     if (!session) {
       session = {
-        id: randomBytes(12).toString('base64url'), repo, sha, pr,
+        id: randomBytes(12).toString('base64url'), repo, sha, pr, context,
         state: 'preparing', phase: 'queued', message: 'Waiting for the previous run', detail: undefined, error: undefined,
         rev: 0, seq: 0, events: [], unread: 0, waiters: new Set(), waking: null, server: null, ended: false,
         lastPoll: Date.now(), lastUse: Date.now(), queue: Promise.resolve(),
       };
       const current = session;
       session.job = {
-        repo, sha, pr, dir: null,
+        repo, sha, pr, side, context, dir: null,
         say(message) { current.message = message; current.detail = undefined; if (current.phase === 'queued') current.phase = 'preparing'; bump(current); log(`${repo}@${sha.slice(0, 7)}: ${message}`); },
         progress(line) { current.detail = line.slice(0, 200); bump(current); },
         note(message) { log(`${repo}@${sha.slice(0, 7)}: ${message}`); },
@@ -379,10 +388,19 @@ export function createLive({ deps, log = () => {}, quietMs = 0, goneMs = GONE_MS
     return { session: id, state: 'closed' };
   }
 
-  /** Before the copy of a repository moves to another commit: the server on the old one stops. */
-  function release(repo, sha) {
+  /**
+   * Before the copy of a context moves to another commit (a run of that commit there): the
+   * server on the old one stops.
+   */
+  function release(repo, sha, context = null) {
     const session = sessions.get(repo);
-    if (session && session.sha !== sha) end(session, 'closed', 'Lean was run on another commit of this repository');
+    if (session && session.context === context && session.sha !== sha) end(session, 'closed', 'Lean was run on another commit of this repository');
+  }
+
+  /** Before a copy of a repository is removed (the folder `copy`): a server running there stops. */
+  function leave(repo, copy) {
+    const session = sessions.get(repo);
+    if (session && session.job.copy === copy) end(session, 'closed', 'Its copy of the repository was removed to make room for another');
   }
 
   const ticker = setInterval(() => {
@@ -402,7 +420,7 @@ export function createLive({ deps, log = () => {}, quietMs = 0, goneMs = GONE_MS
     for (const session of [...sessions.values()]) end(session, 'closed', 'The helper is stopping');
   }
 
-  return { open, poll, send, close, release, shutdown, sessions };
+  return { open, poll, send, close, release, leave, shutdown, sessions };
 }
 
 /**
@@ -438,16 +456,17 @@ export function createLiveRelay({ remote, begin, finish, log = () => {}, pollMax
     for (const id of [...ended.keys()].slice(0, Math.max(0, ended.size - 20))) ended.delete(id);
     for (const answer of [...session.waiters]) answer();
     // (Left unsaid when the codespace is not connected: the session there ends by itself.)
-    if (session.remoteId && !there) remote.notify(session.repo, '/live/close', { repo: session.repo, sha: session.sha, session: session.remoteId });
+    if (session.remoteId && !there) remote.notify(session.repo, '/v2/live/close', { repo: session.repo, sha: session.sha, session: session.remoteId });
     Promise.resolve().then(() => finish(session.repo)).catch(() => { /* nothing to undo */ });
   }
 
   /** A request to the helper in the codespace about this session. */
   async function ask(session, pathname, body, timeoutMs) {
-    const order = { repo: session.repo, sha: session.sha, ...body };
+    // (Where the commit is read goes with every request: see the helper's `handle`.)
+    const order = { repo: session.repo, sha: session.sha, pr: session.pr || undefined, side: session.side || undefined, ...body };
     let answer = await remote.request(session.repo, session.say, 'POST', pathname, order, timeoutMs);
     if (answer.status === 403) {
-      await remote.request(session.repo, session.say, 'POST', '/allow', { repo: session.repo });
+      await remote.request(session.repo, session.say, 'POST', '/v2/allow', { repo: session.repo });
       answer = await remote.request(session.repo, session.say, 'POST', pathname, order, timeoutMs);
     }
     if (answer.status === 404) throw new Error('The helper in the codespace is older than this one, and has no infoview');
@@ -455,15 +474,15 @@ export function createLiveRelay({ remote, begin, finish, log = () => {}, pollMax
     return answer.json;
   }
 
-  function open({ repo, sha, pr = null, path: file, restart = false }) {
+  function open({ repo, sha, pr = null, side = null, context = null, path: file, restart = false }) {
     let session = sessions.get(repo);
-    if (session && session.sha !== sha) {
-      end(session, 'closed', 'Lean was started on another commit of this repository');
+    if (session && (session.sha !== sha || session.context !== context)) {
+      end(session, 'closed', session.sha !== sha ? 'Lean was started on another commit of this repository' : 'Lean was started on this commit elsewhere (another pull request, or outside one)');
       session = null;
     }
     if (!session) {
       session = {
-        id: randomBytes(12).toString('base64url'), repo, sha, pr, remoteId: null,
+        id: randomBytes(12).toString('base64url'), repo, sha, pr, side, context, remoteId: null,
         state: 'preparing', phase: 'preparing', message: 'Connecting to the codespace', detail: undefined, error: undefined,
         rev: 0, waiters: new Set(), ended: false, queue: Promise.resolve(),
       };
@@ -485,7 +504,7 @@ export function createLiveRelay({ remote, begin, finish, log = () => {}, pollMax
     target.queue = target.queue.then(async () => {
       if (target.ended) return;
       try {
-        const answer = await ask(target, '/live/open', { pr, path: file, restart: Boolean(restart) }, 60 * 1000);
+        const answer = await ask(target, '/v2/live/open', { path: file, restart: Boolean(restart) }, 60 * 1000);
         if (target.ended) return;
         // (The session there may be a new one: the codespace was stopped and started meanwhile.)
         target.remoteId = answer.session;
@@ -510,7 +529,7 @@ export function createLiveRelay({ remote, begin, finish, log = () => {}, pollMax
     }
     if (session.ended || !session.remoteId) return describe(session);
     try {
-      const answer = await ask(session, '/live/poll', { session: session.remoteId, after, rev, wait: waits }, waits + 30 * 1000);
+      const answer = await ask(session, '/v2/live/poll', { session: session.remoteId, after, rev, wait: waits }, waits + 30 * 1000);
       if (answer.state === 'closed' || answer.state === 'error') end(session, answer.state, answer.error, true);
       return { ...answer, session: session.id };
     } catch (error) {
@@ -524,7 +543,7 @@ export function createLiveRelay({ remote, begin, finish, log = () => {}, pollMax
     if (!session) return { session: id, state: 'closed' };
     if (!session.remoteId) return { session: id, state: session.state, sent: 0 };
     try {
-      return { ...(await ask(session, '/live/send', { session: session.remoteId, messages }, 60 * 1000)), session: id };
+      return { ...(await ask(session, '/v2/live/send', { session: session.remoteId, messages }, 60 * 1000)), session: id };
     } catch (error) {
       end(session, 'error', error.message);
       return { session: id, state: 'error', error: error.message };

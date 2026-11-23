@@ -522,6 +522,8 @@
           return { text: `Lean failed on this file: ${helper.error || 'unknown error'}`, button: 'Retry' };
         case 'offline':
           return { text: `${lead}The Lean helper is not running.` };
+        case 'outdated':
+          return { text: `${lead}The Lean helper that is running is older than this extension, so it is not used. Update it and start it again.` };
         case 'unauthorized':
           return { text: `${lead}The helper rejected the token (see the extension's options).` };
         default:

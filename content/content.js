@@ -942,6 +942,9 @@
     if (fileRef.side !== 'left' && window.LeanPRScanner) window.LeanPRScanner.filePaths().forEach((path) => paths.add(path));
     sendMessageP({
       action: 'HELPER_RUN', owner: fileRef.owner, repo: fileRef.repo, pr: fileRef.pr, sha: exact.sha,
+      // The pull request's own commit, or the base it is compared with: the helper keeps the two
+      // apart, since code run for one could otherwise shape the results of the other.
+      side: fileRef.side === 'left' ? 'base' : 'head',
       paths: [...paths], allow: exact.state === 'not_allowed'
     }).then((res) => {
       if (!isCurrent(tokenInfo)) return;

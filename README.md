@@ -76,8 +76,8 @@ Lean can run in two places:
 |---|---|---|
 | Start with | `node helper/lean-lens-helper.mjs` | `node helper/lean-lens-helper.mjs --codespaces` |
 | You need | Node 20+, `git`, [`elan`](https://github.com/leanprover/elan) | Node 20+, [`gh`](https://cli.github.com) |
-| Disk used on your machine | about 3 GB per Lean version, 10 GB while a Mathlib project is in use | the results only |
-| First run on a Mathlib project | minutes; about 80 seconds if you link a built checkout | about 6 minutes |
+| Disk used on your machine | about 3 GB per Lean version, and 10 GB for each copy of a Mathlib project in use (two at most, see [Safety](#safety)) | the results only |
+| First run on a Mathlib project | minutes; less for a project that uses Mathlib, if you link a built checkout of it (Mathlib's build is taken from there) | about 6 minutes |
 | Cost | none | your own Codespaces allowance |
 
 ### Set it up
@@ -88,15 +88,29 @@ Lean can run in two places:
 
 The tooltip shows the progress. When the run is done, hovers on those files are Lean's own. Results are kept, so they stay instant afterwards.
 
+After pulling updates, reload the extension and also stop the helper and start it again: a helper that was left running is still the old one. The extension uses nothing from a helper older than itself, neither its results nor its sandbox, and asks it to run or allow nothing in a form it would carry out; the tooltip and **Test Connection** say so until it is replaced. An extension that was not reloaded is in turn refused runs by a newer helper.
+
 ### On your machine
 
-If you already have the project built, link your checkout. The helper then starts from a copy of it instead of downloading everything, and never touches the checkout itself:
+If you have a checkout of the project with its dependencies built, link it. The helper then takes from there the commits it needs, and those dependencies that are as the commit's manifest says, with their builds, instead of downloading them. It never touches the checkout itself.
 
 ```bash
 node helper/lean-lens-helper.mjs --link owner/repo=/path/to/your/checkout
 ```
 
-The helper keeps little on disk. A repository's copy and build are removed 30 minutes after its last run and when the helper stops; only the results stay. To remove everything else it keeps:
+The dependencies are the point of a link: their builds are gigabytes (Mathlib's alone some 6 GB, which a fresh copy then gets in well under a minute, on macOS without using more disk), and without them a link only saves cloning the repository. They are also what the pull request's code can then read, and send out while it fetches the rest. So the helper takes only what is, as far as it can tell, public already, and leaves the rest to Lake to fetch as without a link (saying in its log which package, and why):
+
+- **Only packages the commit's manifest names, at the commit it names, from the remote it names.** Your checkout has to have the package checked out at exactly that commit. A package left there from another branch is never looked at. (The manifest is the pull request's, so its names and commits are checked before use: a plain folder name, a full commit hash.)
+- **Only packages that hold no work of yours**: nothing changed or added without being committed, no branch with commits its remote does not have, nothing stashed.
+- **None of a package's git folder.** The copy gets a new one with that one commit and nothing else: no history, branches, stashes or hooks, and no settings but the remote's URL as the manifest names it, without any password, token or query in it.
+- **The package's files as that commit has them**, checked out afresh, so nothing ignored or untracked comes along; **and its build** (`.lake/build`), which is what saves the time.
+- **Only into a new copy**, one the helper has just made for the run, before any of the pull request's code has run in it. A copy that code has run in fetches what it is missing as without a link (code that ran there could otherwise have left a program behind, waiting for the helper to write there).
+
+What this leaves: the helper cannot tell how a build was made, and does not check it against its sources when taking it. Lake does that when it uses one, by the sources' content, and builds anew what does not match; but a build left from something you once tried in a package and undid can still be read, and a build names the folder it was made in. And a dependency that not everyone may fetch is, for a pull request from someone who may not, as readable as a public one once it is in your checkout. If either matters to you, start the helper with `--commits-only`: it then takes the commits from your checkout and nothing else. That is remembered with each link, also when the helper is started again without it; give `--link` again without `--commits-only` to take dependencies once more. A helper that is already running goes by that too, from its next run on: each run reads the link, the checkout and whether to take its dependencies, from the settings as they are when it starts, and goes by that throughout. Every change to the settings (a link, a repository allowed) is made to them as they are on disk then, so no helper or command undoes what another wrote; a change that cannot be written changes nothing, and settings that cannot be read are reported and left as they are, never replaced. A copy that holds dependencies taken earlier (kept with `--keep-builds`) is not used by a run that takes commits only: it is removed and the run starts from a new one.
+
+Of the checkout itself only the commit being read is taken: not your other branches, and not your own build (`.lake/build`). For mathlib4 itself, Mathlib's build is therefore downloaded as without a link. Nor its remote: the copy's is the repository's own URL on GitHub, as without a link. When a commit is missing from your checkout, the helper fetches it from your checkout's `origin` by the URL written there, credentials and all, but gives that URL to git directly and writes it nowhere in the copy.
+
+The helper keeps little on disk. A repository's copies and their builds are removed 30 minutes after its last run and when the helper stops; only the results stay. To remove everything else it keeps:
 
 ```bash
 node helper/lean-lens-helper.mjs clean
@@ -149,10 +163,15 @@ Running Lean on a pull request runs that pull request's code: Lean executes code
 
 - **Lean never starts on its own.** It runs when you press **Run Lean** or **Start Lean**, and only on repositories you have allowed.
 - **The helper answers only the extension.** It listens on `127.0.0.1` and requires its token.
-- **The code runs in a sandbox**, on macOS (`sandbox-exec`) and on Linux ([bubblewrap](https://github.com/containers/bubblewrap), which a codespace has). It has no network except while fetching the project's dependencies, cannot read or change your files, and gets none of your environment. Where there is no working sandbox (on Linux, when bubblewrap is missing or may not run), Lean does not run.
+- **The code runs in a sandbox**, on macOS (`sandbox-exec`) and on Linux ([bubblewrap](https://github.com/containers/bubblewrap), which a codespace has). It has no network except while fetching the project's dependencies, and gets none of your environment. It can read the system's own files, the project's version of Lean and the repository's copy, and can change only that copy: your files it can neither read nor change, wherever you keep them (on macOS that includes `/opt`, `/usr/local`, `/Applications` and other disks, so programs installed with Homebrew are not there for it either). On macOS it also cannot open applications, read the clipboard or your terminals, or see or stop your other programs. Where there is no working sandbox (on Linux, when bubblewrap is missing or may not run; on macOS, when the check of the sandbox fails), Lean does not run.
+- **While fetching dependencies on macOS**, the code's only way out is a proxy of the helper's, which makes https connections (port 443) to machines out on the internet and to nothing else: not to programs on your machine, and not to your local network. The proxy listens on a socket file in a folder of the helper's own, and that file is all the code may connect to: no port of your machine, the proxy's included. On Linux the fetching step has the network as your machine has it.
+- **The network ends with the fetching step.** The step is over when its command exits, or after an hour if it has not by then (`--fetch-timeout`). Its connections are closed at that moment, and a program it left running has no way out afterwards: on Linux the sandbox ends with the command and every process in it, on macOS the proxy answers only the step it was opened for, and when the helper stops its socket is removed, which leaves such a program nothing to connect to.
+- **With developer tools older than Xcode 26 on macOS** (a `git` before 2.47), or a macOS older than 13 (a `curl` before 7.84), those cannot fetch through a socket file, and dependencies are not fetched: the run stops with an error naming the tool and its version, and the helper says so when it starts. Update the developer tools (`xcode-select --install`, or Software Update) or macOS. Or start the helper with `--proxy-port-fallback`: the proxy then listens on a port of your machine for them. That works the same, with one difference: a program that a project's code left running, and that the helper could not find to stop, may still connect to that port for as long as it lives. While the helper runs the proxy is what is there, and refuses it. Once the helper has stopped, another program that came to listen on that same port would be within its reach.
+- **While dependencies are fetched, the code can send out whatever it can read**: on macOS to machines on the internet over https, on Linux wherever your machine can reach. Of what is yours, that is the repository's copy. With `--link`, that copy holds from your checkout the commit being read and those dependencies, with their builds, that are as the commit's manifest says and hold no work of yours, each with a new git folder (see [On your machine](#on-your-machine) for what is checked and what that leaves; `--commits-only` takes the commit alone).
+- **One pull request's code cannot touch what you see elsewhere.** Code that has run in a copy of the repository can leave files there that shape later runs. So a pull request's own commits run in a copy that only they use, and their results are shown on that pull request alone, even for a commit that another pull request or a branch has too. Every other commit (the base a pull request is compared with, a commit outside any pull request) runs in a copy that only that commit uses; its results are shown wherever that commit is. Lean's server for the InfoView runs in the copy a run would use (on a pull request's page, that pull request's), and stops if a run moves that copy to another commit or it is removed to make room. The helper keeps two copies of a repository (`--copies`), the two used last, so going between the sides of a pull request fetches nothing again; a third starts fresh and replaces the older one, as do others when the disk is too full for Mathlib's build. With a [linked checkout](#on-your-machine), a fresh copy takes its dependencies' builds from there instead of downloading them. Results made by earlier versions of the helper, which shared one copy, are no longer shown: press **Run Lean** again.
 - **In a codespace** the sandbox also keeps the code away from the codespace's GitHub token. Without a working sandbox nothing runs there either.
 
-The sandbox guards against the obvious; it is not a guarantee. `--no-sandbox` turns it off, which a project with private dependencies needs. Lean then runs with your permissions. In a codespace, where the code could then change the codespace itself and use its GitHub token, each such run gets a new codespace, deleted when the run is over: slower, since Lean is set up afresh each time. The helper notes the identifier GitHub gives that codespace (in `codespaces/` in its cache folder) before starting anything in it, and deletes that one only, never one found by its name or repository. The InfoView needs Lean to stay running, so with `--no-sandbox` it is not offered in a codespace (only for repositories run on your machine with `--here`). If the helper stops before it can, the next start deletes what was noted and no running helper is using; failing all that, GitHub deletes it an hour after it stops.
+The sandbox guards against the obvious; it is not a guarantee. `--no-sandbox` turns it off, which a project with private dependencies needs, and on macOS one whose dependencies are not fetched over https, one whose build runs a program that is part of neither macOS nor Lean, or a machine that reaches the internet only through a proxy of its own. Lean then runs with your permissions. In a codespace, where the code could then change the codespace itself and use its GitHub token, each such run gets a new codespace, deleted when the run is over: slower, since Lean is set up afresh each time. The helper notes the identifier GitHub gives that codespace (in `codespaces/` in its cache folder) before starting anything in it, and deletes that one only, never one found by its name or repository. The InfoView needs Lean to stay running, so with `--no-sandbox` it is not offered in a codespace (only for repositories run on your machine with `--here`). If the helper stops before it can, the next start deletes what was noted and no running helper is using; failing all that, GitHub deletes it an hour after it stops.
 
 Worth knowing about what you allow:
 
@@ -170,21 +189,25 @@ Worth knowing about what you allow:
 - GitHub stops a codespace that nobody has connected to for 30 minutes. The helper keeps a running job alive, but a machine asleep for longer loses the run.
 - The InfoView keeps four files open in Lean's server. Clicking in a fifth closes the one opened least recently; clicking in that one again opens it anew.
 - With `--codespaces`, The Lean server runs in the repository's codespace, and the helper here forwards the InfoView's messages.
-- Tested with Lean 4.35, on macOS and in GitHub's default codespace image.
+- Tested with Lean 4.35 on macOS and in GitHub's default codespace image, and with Lean 4.36 on macOS.
 
 ### Helper options
 
 | Option | What it does |
 |---|---|
 | `--codespaces` | Run Lean in GitHub Codespaces instead of on this machine |
-| `--link owner/repo=PATH` | Start from your own built checkout of a repository |
+| `--link owner/repo=PATH` | Take commits, and dependencies that pass the checks, from your own checkout of a repository |
+| `--commits-only` | With `--link`: take the commits only, none of the dependencies (remembered for each link until it is given again without this) |
 | `--allow owner/repo` | Allow a repository ahead of time |
 | `--here owner/repo` | With `--codespaces`: run this repository on your machine all the same |
 | `--keep-builds` | Keep builds between runs: faster next time, more disk |
 | `--keep-codespaces` | Leave codespaces running when idle and when the helper stops (not with `--no-sandbox`, where each run's codespace is deleted) |
 | `--tidy-after MINUTES` | How long an unused build or codespace stays (default 30) |
+| `--fetch-timeout MINUTES` | How long fetching a project's dependencies may take before it is stopped (default 60) |
+| `--copies N` | How many copies of a repository are kept at a time, each with its build (default 2) |
 | `--port N` | Listen on another port (default 5326) |
 | `--no-sandbox` | Run a project's code without the sandbox, with your permissions (without this, no sandbox means no run) |
+| `--proxy-port-fallback` | On macOS with a `git` before 2.47 or a `curl` before 7.84: fetch dependencies through a port of your machine rather than not at all (see [Safety](#safety)) |
 
 `node helper/lean-lens-helper.mjs --help` lists the rest. The helper can also elaborate files without the extension:
 
@@ -205,6 +228,12 @@ In Chrome, right-click the toolbar icon → **Options**. In Firefox, open `about
 
 ```bash
 node test/run_tests.js
+```
+
+Some checks try the real sandbox on files made for the purpose. They can only be made where the sandbox works (on macOS, and not from inside another sandbox); elsewhere they are left out, and the end of the run lists them under `NOT RUN`. On the machine that is to vouch for the sandbox, require them, so that a sandbox that does not start, or that the helper's own check does not find, fails the run:
+
+```bash
+LEAN_LENS_REQUIRE_SANDBOX=1 node test/run_tests.js
 ```
 
 The tests need no Lean installation. Many expected outputs are Lean's own hovers on the same code, and `test/demo_pr.html` imitates a GitHub diff for trying tooltips offline.

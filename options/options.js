@@ -143,6 +143,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 : 'No sandbox on this system, so the helper will not run Lean (see the README).');
           helperTestResult.textContent = `✓ Connected. ${sandbox} Allowed repositories: ${allowed.length ? allowed.join(', ') : 'none yet'}.`;
           helperTestResult.style.color = '#3fb950';
+        } else if (res && res.state === 'outdated') {
+          helperTestResult.textContent = '✗ The helper that is running is older than this extension, so it is not used. Update it (the folder you start it from), stop it, and start it again.';
+          helperTestResult.style.color = '#f85149';
         } else if (res && res.state === 'unauthorized') {
           helperTestResult.textContent = '✗ The helper is running but rejected this token.';
           helperTestResult.style.color = '#f85149';
