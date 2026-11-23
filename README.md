@@ -131,7 +131,7 @@ node helper/lean-lens-helper.mjs codespaces --delete
 
 With the Lean helper switched on, an **InfoView** tab at the right edge of the page is shown. It contains Lean's InfoView: the tactic state, expected type, messages, and widgets at the position you last clicked.
 
-The panel can be widened or narrowed by dragging its left edge, and hidden with **⟩**. Lean keeps running while it is hidden.
+The panel can be widened or narrowed by dragging its left edge, and hidden with **⟩**. Lean keeps running while it is hidden. **Ctrl+Shift+Enter** (**⌘⇧↩** on a Mac) shows or hides it as well, except while typing in a text field such as a review comment.
 
 While the panel is open, hovers show at its bottom, under the InfoView, instead of in a tooltip beside the code: the type and docstring of what the pointer last rested on, estimated (and marked so) or Lean's own, as the tooltip would show them. Such a hover stays when the pointer moves on, so it can be read and scrolled; the next hover replaces it, **Esc** clears it, and the pin (or **Alt**) keeps it while the pointer rests elsewhere. Drag the line above it to share the panel's height differently. With the panel hidden, hovers are tooltips again.
 

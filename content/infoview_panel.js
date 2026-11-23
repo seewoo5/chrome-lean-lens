@@ -50,6 +50,17 @@
     }
   });
 
+  /** Ctrl+Shift+Enter, or Cmd+Shift+Enter. */
+  function isToggleKey(event) {
+    return event.key === 'Enter' && event.shiftKey && (event.ctrlKey || event.metaKey) && !event.altKey && !event.repeat;
+  }
+
+  /** In a text field (a review comment, say), the keys are left to what is being typed. */
+  function isTyping(target) {
+    if (!target || !target.closest) return false;
+    return Boolean(target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]'));
+  }
+
   class InfoviewPanel {
     constructor() {
       this.root = null;
@@ -64,6 +75,19 @@
       this.enabled = false;
       this.commits = new Map(); // pull request → its commit, asked of GitHub when the page does not say
       this.onClick = (event) => this.clicked(event);
+      // Ctrl+Shift+Enter (⌘⇧↩ on a Mac) shows or hides the panel, as its tab and ⟩ do.
+      window.addEventListener('keydown', (event) => {
+        if (!isToggleKey(event) || isTyping(event.target) || !this.toggle()) return;
+        event.preventDefault();
+        event.stopPropagation();
+      }, true);
+    }
+
+    /** Show the panel if hidden, hide it if shown; false when it is not on this page. */
+    toggle() {
+      if (!this.enabled || !this.page || !this.root || this.root.classList.contains('lean-infoview-gone')) return false;
+      this.setOpen(!this.open);
+      return true;
     }
 
     /**
@@ -154,7 +178,7 @@
       this.root = document.createElement('div');
       this.root.className = 'lean-infoview lean-infoview-closed';
       this.root.innerHTML = `
-        <button class="lean-infoview-tab" title="Show Lean's infoview: goals and messages at the place you click (Lean Lens)">Infoview</button>
+        <button class="lean-infoview-tab" title="Show Lean's infoview: goals and messages at the place you click (Lean Lens). Ctrl+Shift+Enter / ⌘⇧↩">Infoview</button>
         <div class="lean-infoview-panel" role="complementary" aria-label="Lean infoview">
           <div class="lean-infoview-grip" title="Drag to resize"></div>
           <div class="lean-infoview-head">
@@ -343,6 +367,8 @@
     }
 
     fromHost(message) {
+      // The shortcut, pressed while the panel had the keyboard.
+      if (message && message.type === 'toggle') { this.toggle(); return; }
       if (!message || message.type !== 'reveal' || !this.page || message.repo !== this.page.repo) return;
       const outline = window.LeanOutlinePanel;
       const line = Number(message.line);

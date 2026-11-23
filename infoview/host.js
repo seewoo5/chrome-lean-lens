@@ -628,6 +628,12 @@
 
   $('start').addEventListener('click', () => { if (button) editor.start(button.allow); });
   $('stop').addEventListener('click', () => editor.stop('You stopped Lean.'));
+  // Ctrl+Shift+Enter (⌘⇧↩) hides the panel from inside it too: the page on GitHub does that.
+  window.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || !event.shiftKey || !(event.ctrlKey || event.metaKey) || event.altKey || event.repeat || !panelPort) return;
+    event.preventDefault();
+    panelPort.postMessage({ type: 'toggle' });
+  }, true);
   // The page is going away: Lean's server need not wait to notice.
   window.addEventListener('pagehide', () => editor.stop());
 
