@@ -5895,6 +5895,36 @@ console.log("26. Testing hovers in the infoview's panel...");
   console.log("   ✓ Hovers in the infoview's panel verified.\n");
 }
 
+// The /changes view: its `div.blob-wrapper.data.file` elements name no file, and must not hide
+// the labelled regions that do (no Lean file found meant no outline and no infoview).
+{
+  console.log("Testing the files found on GitHub's /changes view...");
+  const el = (attrs, extra = {}) => Object.assign({ getAttribute: (k) => (k in attrs ? attrs[k] : null), querySelector: () => null }, extra);
+  const labels = {
+    l1: { textContent: '\u200eMathlib/Algebra/Module/Lattice/Integral.lean\u200e' },
+    l2: { textContent: '\u200eMathlib.lean\u200e' }
+  };
+  const blobs = [el({ class: 'blob-wrapper data file' }), el({ class: 'blob-wrapper data file' })];
+  const regions = [el({ 'aria-labelledby': 'l1', role: 'region' }), el({ 'aria-labelledby': 'l2', role: 'region' })];
+  const saved = context.document;
+  context.document = {
+    querySelectorAll: (sel) => (sel === '[role="region"][aria-labelledby]' ? regions : blobs),
+    getElementById: (id) => labels[id] || null
+  };
+  try {
+    assert.deepStrictEqual([...prScanner.filePaths()], ['Mathlib/Algebra/Module/Lattice/Integral.lean', 'Mathlib.lean']);
+    assert.deepStrictEqual([...prScanner.fileContainers()].map((e) => regions.indexOf(e)), [0, 1]);
+    // A classic container that names its file is still the one used.
+    const classic = el({ 'data-tagsearch-path': 'A.lean', 'data-path': 'A.lean' });
+    context.document.querySelectorAll = (sel) => (sel === '[role="region"][aria-labelledby]' ? regions : [classic, ...blobs]);
+    assert.deepStrictEqual([...prScanner.fileContainers()].map((e) => e === classic), [true]);
+    assert.deepStrictEqual([...prScanner.filePaths()], ['A.lean']);
+  } finally {
+    context.document = saved;
+  }
+  console.log("   ✓ /changes view files verified.\n");
+}
+
 Promise.all(asyncChecks).then(() => {
   console.log("   ✓ Rewrite replay verified.\n");
   if (notRun.length) {

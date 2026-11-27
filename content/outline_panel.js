@@ -48,8 +48,7 @@
   /** The page's diff containers of the file at `path`, outermost first. */
   function fileContainers(path) {
     const scanner = window.LeanPRScanner;
-    let all = Array.from(document.querySelectorAll(FILE_CONTAINERS));
-    if (!all.length) all = Array.from(document.querySelectorAll('[role="region"][aria-labelledby]'));
+    const all = scanner ? scanner.fileContainers() : Array.from(document.querySelectorAll(FILE_CONTAINERS));
     const pathOf = (el) => el.getAttribute('data-tagsearch-path') || (scanner ? scanner.extractFilePath(el) : el.getAttribute('data-file-path'));
     const mine = all.filter((el) => pathOf(el) === path);
     return mine.filter((el) => !mine.some((other) => other !== el && other.contains(el)));

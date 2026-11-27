@@ -496,15 +496,7 @@
 
       try {
         // Query file containers (classic, split, and new React /changes view)
-        let fileContainers = document.querySelectorAll(
-          '.file, .js-file, [data-details-container-group="file"], [data-file-type=".lean"], ' +
-          '[data-component="diff-file"], [data-tag="diff-entry"], section[data-file-path], ' +
-          'div[data-file-path]'
-        );
-        // Newer /changes view: one labelled region per file.
-        if (fileContainers.length === 0) {
-          fileContainers = document.querySelectorAll('[role="region"][aria-labelledby]');
-        }
+        const fileContainers = this.fileContainers();
 
         let filesFound = 0;
         fileContainers.forEach((fileEl) => {
@@ -533,6 +525,21 @@
       } finally {
         this.isScanning = false;
       }
+    }
+
+    /**
+     * The page's file containers: those of the classic and React views that name their file,
+     * else (the newer /changes view) one labelled region per file. The /changes view has
+     * elements of class `file` too (`div.blob-wrapper.data.file`), which name no file: they
+     * must not keep the regions from being looked at.
+     */
+    fileContainers() {
+      const named = Array.from(document.querySelectorAll(
+        '.file, .js-file, [data-details-container-group="file"], [data-file-type=".lean"], ' +
+        '[data-component="diff-file"], [data-tag="diff-entry"], section[data-file-path], div[data-file-path]'
+      )).filter((el) => el.getAttribute('data-tagsearch-path') || this.extractFilePath(el));
+      if (named.length) return named;
+      return Array.from(document.querySelectorAll('[role="region"][aria-labelledby]'));
     }
 
     /**
@@ -683,11 +690,7 @@
 
     /** Paths of every Lean file in the PR on this page, including diffs GitHub shows collapsed. */
     filePaths() {
-      let containers = document.querySelectorAll(
-        '.file, .js-file, [data-details-container-group="file"], [data-file-type=".lean"], ' +
-        '[data-component="diff-file"], [data-tag="diff-entry"], section[data-file-path], div[data-file-path]'
-      );
-      if (containers.length === 0) containers = document.querySelectorAll('[role="region"][aria-labelledby]');
+      const containers = this.fileContainers();
       const paths = new Set();
       containers.forEach((el) => {
         const p = this.extractFilePath(el);
