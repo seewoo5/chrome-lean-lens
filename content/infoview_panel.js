@@ -50,6 +50,19 @@
     }
   });
 
+  /**
+   * The address of a file of the extension, or null when this script has outlived its extension:
+   * after the extension is reloaded or updated, the script in a page opened before keeps running,
+   * but the extension's functions throw ("Extension context invalidated").
+   */
+  function extensionUrl(file) {
+    try {
+      return chrome.runtime && chrome.runtime.id ? chrome.runtime.getURL(file) : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
   /** Ctrl+Shift+Enter, or Cmd+Shift+Enter. */
   function isToggleKey(event) {
     return event.key === 'Enter' && event.shiftKey && (event.ctrlKey || event.metaKey) && !event.altKey && !event.repeat;
@@ -292,6 +305,19 @@
     /** The extension's page in the panel, made the first time the panel opens. */
     ensureFrame() {
       if (this.frame && this.root.contains(this.frame)) return;
+      const src = extensionUrl('infoview/host.html');
+      const origin = extensionUrl('');
+      if (!src || !origin) {
+        // The extension was reloaded since this page was: only a new page has it again.
+        const body = this.root.querySelector('.lean-infoview-body');
+        if (!Array.from(body.children).some((el) => el.classList.contains('lean-infoview-stale'))) {
+          const note = document.createElement('div');
+          note.className = 'lean-infoview-stale';
+          note.textContent = 'Lean Lens was reloaded or updated since this page was opened. Reload the page to use the infoview.';
+          body.appendChild(note);
+        }
+        return;
+      }
       const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
       const frame = document.createElement('iframe');
       frame.className = 'lean-infoview-frame';
@@ -307,14 +333,14 @@
         const channel = new MessageChannel();
         channel.port1.onmessage = (event) => this.fromHost(event.data);
         // (Delivered only if the frame still shows the extension's page.)
-        frame.contentWindow.postMessage({ leanLens: 'infoview-panel', key: answer.key }, new URL(chrome.runtime.getURL('')).origin, [channel.port2]);
+        frame.contentWindow.postMessage({ leanLens: 'infoview-panel', key: answer.key }, new URL(origin).origin, [channel.port2]);
         if (this.port) this.port.close();
         this.port = channel.port1;
         this.sent = '';
         this.port.postMessage({ type: 'theme', theme: pageTheme() });
         this.tell();
       });
-      frame.src = `${chrome.runtime.getURL('infoview/host.html')}#${id}`;
+      frame.src = `${src}#${id}`;
       this.root.querySelector('.lean-infoview-body').appendChild(frame);
       this.frame = frame;
     }

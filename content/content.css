@@ -963,7 +963,8 @@ html.lean-infoview-open .lean-outline { right: calc(16px + var(--lean-infoview-w
   border-top: 1px solid var(--lean-infoview-border);
   overflow: hidden;
 }
-.lean-infoview-hover-empty {
+.lean-infoview-hover-empty,
+.lean-infoview-stale {
   padding: 10px 12px;
   color: var(--lean-infoview-muted);
 }

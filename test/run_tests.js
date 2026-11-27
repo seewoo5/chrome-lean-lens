@@ -5912,6 +5912,19 @@ console.log("26. Testing hovers in the infoview's panel...");
   assert.strictEqual(view.dock, hover);
   panel.refresh(false);
   assert.strictEqual(view.dock, null, 'no panel on the page: hovers beside the code');
+  // The extension reloaded since the page was opened: its functions throw, and the panel says
+  // to reload the page instead of failing.
+  dctx.chrome.runtime.getURL = () => { throw new Error('Extension context invalidated.'); };
+  panel.frame = null;
+  panel.setOpen(false);
+  panel.setOpen(true);
+  panel.setOpen(false);
+  panel.setOpen(true);
+  const ivBody = panel.root.querySelector('.lean-infoview-body');
+  const stale = ivBody.children.filter((el) => el.classList.contains('lean-infoview-stale'));
+  assert.strictEqual(stale.length, 1, 'said once');
+  assert(/Reload the page/.test(stale[0].textContent));
+  assert.strictEqual(panel.frame, null);
   console.log("   ✓ Hovers in the infoview's panel verified.\n");
 }
 
