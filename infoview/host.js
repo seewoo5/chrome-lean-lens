@@ -20,6 +20,26 @@
   // Notifications whose last one for each file is kept, for an infoview that asks after it came.
   const REPLAYED = new Set(['textDocument/publishDiagnostics', '$/lean/fileProgress']);
 
+  /**
+   * Lean's silent diagnostics, which are for the editor's own marks and not to be read (the
+   * client asks for them, as editors do: `silentDiagnosticSupport`). Its "Goals accomplished!"
+   * is one, covering the whole declaration: the infoview leaves such diagnostics out of all the
+   * file's messages but not out of those at the cursor, where it would show at every place of a
+   * finished proof, its middle too. So they are taken out before the infoview sees them.
+   */
+  const notSilent = (diagnostic) => !(diagnostic && diagnostic.isSilent);
+
+  /** The params of `textDocument/publishDiagnostics` without the silent diagnostics. */
+  function audibleParams(method, params) {
+    if (method !== 'textDocument/publishDiagnostics' || !params || !Array.isArray(params.diagnostics)) return params;
+    return Object.assign({}, params, { diagnostics: params.diagnostics.filter(notSilent) });
+  }
+
+  /** Whether a request asks Lean for the diagnostics of some lines (an answer to filter the same way). */
+  function asksDiagnostics(method, params) {
+    return method === '$/lean/rpc/call' && Boolean(params) && params.method === 'Lean.Widget.getInteractiveDiagnostics';
+  }
+
   const short = (sha) => String(sha || '').slice(0, 7);
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -250,10 +270,11 @@
         if (!waiting) return;
         if (typeof waiting === 'function') waiting(message);
         else if (message.error) this.env.frame.post({ result: waiting.call, error: message.error });
-        else this.env.frame.post({ result: waiting.call, value: message.result });
+        else this.env.frame.post({ result: waiting.call, value: waiting.diagnostics && Array.isArray(message.result) ? message.result.filter(notSilent) : message.result });
         return;
       }
       if (typeof message.method !== 'string') return;
+      message = Object.assign({}, message, { params: audibleParams(message.method, message.params) });
       const uri = message.params && (message.params.uri || (message.params.textDocument && message.params.textDocument.uri));
       if (REPLAYED.has(message.method) && uri) {
         if (!session.last.has(message.method)) session.last.set(message.method, new Map());
@@ -356,7 +377,7 @@
         case 'sendClientRequest': {
           if (typeof args[1] !== 'string') { fail('Not a request'); return; }
           const id = this.lspId += 1;
-          session.requests.set(id, { call: message.call });
+          session.requests.set(id, { call: message.call, diagnostics: asksDiagnostics(args[1], args[2]) });
           this.toServer(session, { id, method: args[1], params: args[2] });
           return;
         }

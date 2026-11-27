@@ -5600,6 +5600,26 @@ console.log("25. Testing the infoview...");
     answerPoll({ session: 's1', state: 'ready', rev: 1, events: [{ seq: 6, t: 'lsp', m: { id: connect.id, result: { sessionId: '42' } } }] });
     await settle();
     assert.deepStrictEqual(JSON.parse(JSON.stringify(toFrame)), [{ result: 3, value: '42' }]);
+    // Lean's silent diagnostics (its "Goals accomplished!", over the whole declaration) are not
+    // the infoview's to show: it would show them at every place of a finished proof.
+    const accomplished = { range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }, fullRange: { start: { line: 0, character: 0 }, end: { line: 9, character: 7 } }, severity: 3, isSilent: true, leanTags: [2], message: 'Goals accomplished!' };
+    const unsolved = { range: { start: { line: 3, character: 0 }, end: { line: 3, character: 5 } }, severity: 1, message: 'unsolved goals' };
+    toFrame.length = 0;
+    answerPoll({ session: 's1', state: 'ready', rev: 1, events: [{ seq: 7, t: 'lsp', m: { method: 'textDocument/publishDiagnostics', params: { uri, version: 1, diagnostics: [accomplished, unsolved] } } }] });
+    await settle();
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(toFrame)), [{ api: 'gotServerNotification', args: ['textDocument/publishDiagnostics', { uri, version: 1, diagnostics: [unsolved] }] }]);
+    fromFrame({ call: 31, method: 'subscribeServerNotifications', args: ['textDocument/publishDiagnostics'] });
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(toFrame.pop().args[1].diagnostics)), [unsolved], 'nor when said again');
+    toFrame.length = 0;
+    fromFrame({ call: 32, method: 'sendClientRequest', args: [uri, '$/lean/rpc/call', { method: 'Lean.Widget.getInteractiveDiagnostics', params: { lineRange: { start: 4, end: 5 } }, sessionId: '42' }] });
+    fromFrame({ call: 33, method: 'sendClientRequest', args: [uri, '$/lean/rpc/call', { method: 'Lean.Widget.getInteractiveGoals', params: {}, sessionId: '42' }] });
+    await settle();
+    const [diagCall, goalCall] = asked.filter(([p]) => p === '/v2/live/send').flatMap(([, body]) => body.messages).slice(-2);
+    answerPoll({ session: 's1', state: 'ready', rev: 1, events: [
+      { seq: 8, t: 'lsp', m: { id: diagCall.id, result: [accomplished, unsolved] } },
+      { seq: 9, t: 'lsp', m: { id: goalCall.id, result: [accomplished] } }] });
+    await settle();
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(toFrame)), [{ result: 32, value: [unsolved] }, { result: 33, value: [accomplished] }], 'only the answers about diagnostics are filtered');
     // Going to a definition in the repository is the page's to show; elsewhere there is nothing to show.
     fromFrame({ call: 4, method: 'showDocument', args: [{ uri: `${dir}A.lean`, selection: { start: { line: 13, character: 4 }, end: { line: 13, character: 9 } } }] });
     assert.deepStrictEqual(JSON.parse(JSON.stringify(toPanel)), [{ type: 'reveal', repo: 'o/r', sha, pr: '7', path: 'A.lean', line: 14, character: 4 }]);
