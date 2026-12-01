@@ -89,7 +89,9 @@
     const m = location.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/(\d+)/);
     const blob = !m && ctx.blobPage ? ctx.blobPage() : null;
     if (!m && !(blob && /\.lean$/.test(blob.path))) return;
-    const page = m ? `${m[1]}/${m[2]}#${m[3]}` : `${blob.owner}/${blob.repo}@${blob.rest}`;
+    // (A file page whose commit is still being asked of GitHub: read once it is known.)
+    if (blob && blob.pending) return;
+    const page = m ? `${m[1]}/${m[2]}#${m[3]}` : `${blob.owner}/${blob.repo}@${blob.rest}@${blob.sha || ''}`;
     if (indexedPage !== page) { indexedPage = page; indexedPaths.clear(); }
     const paths = (m ? window.LeanPRScanner.filePaths() : [blob.path]).filter(p => !indexedPaths.has(p));
     if (!paths.length) return;
@@ -1340,6 +1342,12 @@
     document.addEventListener('turbo:load', handleNavigation);
     document.addEventListener('pjax:end', handleNavigation);
     window.addEventListener('popstate', handleNavigation);
+    // A file page's commit, asked of GitHub when the page does not name it, is known now.
+    document.addEventListener('lean-lens:page-commit', () => {
+      refreshOutline();
+      refreshInfoview();
+      if (settings.enablePRScanner) indexProjectFiles();
+    });
     // GitHub's code view moves between files (and branches) without any of those events.
     let shownPath = location.pathname;
     new MutationObserver(() => {
@@ -1377,6 +1385,22 @@
       fetch(url, { credentials: 'same-origin' })
         .then((res) => (res.ok ? res.text() : null))
         .then((text) => sendResponse({ text: typeof text === 'string' && text.length < 8e6 ? text : null }), () => sendResponse({ text: null }));
+      return true;
+    }
+
+    // The commit a branch or tag is at, asked of GitHub with the user's session for the worker
+    // (GitHub's API, which it asks itself, answers about public repositories only).
+    if (request.action === "GITHUB_REF_COMMIT") {
+      const part = (p) => typeof p === 'string' && p !== '' && p !== '.' && p !== '..';
+      const ref = typeof request.ref === 'string' ? request.ref.split('/') : [];
+      if (![request.owner, request.repo].every(part) || !ref.length || !ref.every(part)) { sendResponse({ sha: null }); return false; }
+      const url = `/${[request.owner, request.repo].map(encodeURIComponent).join('/')}/latest-commit/${ref.map(encodeURIComponent).join('/')}`;
+      fetch(url, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          const oid = data && data.oid;
+          sendResponse({ sha: typeof oid === 'string' && /^[0-9a-f]{40}$/.test(oid) ? oid : null });
+        }, () => sendResponse({ sha: null }));
       return true;
     }
 

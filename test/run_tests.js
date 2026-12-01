@@ -5288,6 +5288,32 @@ console.log("24. Testing the commits a pull request's page names...");
   assert.strictEqual(blobAt('/o/r/pull/3/files'), null);
   buttons.length = 0;
   console.log("   ✓ File pages on any branch verified.\n");
+
+  // A page without GitHub's data (a signed-in reader's): the page asks GitHub where its ref is,
+  // and says so once it knows.
+  const asked = [];
+  const told = [];
+  rctx.fetch = async (url, init) => { asked.push([url, init.credentials]); return { ok: true, json: async () => ({ oid: H437, url: `/o/r/commit/${H437}` }) }; };
+  rctx.CustomEvent = class { constructor(type) { this.type = type; } };
+  rctx.document.dispatchEvent = (event) => told.push(event.type);
+  buttons.push({ getAttribute: () => 'feat/x branch' });
+  rctx.location.pathname = '/o/r/blob/feat/x/Priv/A.lean';
+  const first = rctx.VersoBinderContext.blobPage();
+  assert.deepStrictEqual([first.ref, first.path, first.sha, first.pending], ['feat/x', 'Priv/A.lean', null, true]);
+  asyncChecks.push(new Promise((resolve) => setTimeout(resolve, 0)).then(() => {
+    rctx.location.pathname = '/o/r/blob/feat/x/Priv/A.lean';
+    const known = rctx.VersoBinderContext.blobPage();
+    assert.deepStrictEqual([known.sha, known.pending], [H437, false]);
+    assert.deepStrictEqual(rctx.VersoBinderContext.pageRevision().head, H437);
+    assert.deepStrictEqual(asked, [['/o/r/latest-commit/feat/x', 'same-origin']], 'asked once, of the ref');
+    assert.deepStrictEqual(told, ['lean-lens:page-commit']);
+    // Another file of the branch: known already.
+    rctx.location.pathname = '/o/r/blob/feat/x/Priv/B.lean';
+    assert.strictEqual(rctx.VersoBinderContext.blobPage().sha, H437);
+    assert.strictEqual(asked.length, 1);
+    buttons.length = 0;
+    delete rctx.fetch;
+  }));
 }
 
 // 25. The infoview: Lean's server kept running by the helper, the page that is its editor, and
@@ -5985,7 +6011,35 @@ console.log("26. Testing hovers in the infoview's panel...");
   console.log("   ✓ /changes view files verified.\n");
 }
 
-Promise.all(asyncChecks).then(() => {
+/**
+ * A private repository: GitHub's API and its raw files do not answer the worker, so it asks the
+ * user's GitHub page (the content script there) for the branch's commit and the file. Run after
+ * the other checks, as it stands in for the worker's requests.
+ */
+async function privateRepositoryChecks() {
+  const realFetchText = context.fetchText;
+  const asked = [];
+  context.fetchText = async () => null;
+  context.chrome.tabs = {
+    sendMessage: (tab, message, options, cb) => {
+      asked.push([tab, message.action, options.frameId, message.ref || message.sha]);
+      cb(message.action === 'GITHUB_REF_COMMIT' ? { sha: 'c'.repeat(40) } : { text: 'def x : Nat := 1' });
+    }
+  };
+  try {
+    // (The tab whose content script last asked the worker something.)
+    workerListeners[0]({ action: 'GET_SETTINGS' }, { id: 'lean-lens-test', url: 'https://github.com/o/priv/blob/feat/x/A.lean', tab: { id: 9 } }, () => {});
+    assert.strictEqual(await context.getRefCommit('o', 'priv', 'feat/x'), 'c'.repeat(40));
+    assert.strictEqual(await context.getFileText({ owner: 'o', repo: 'priv', ref: 'feat/x', path: 'A.lean' }), 'def x : Nat := 1');
+    assert.deepStrictEqual(asked, [[9, 'GITHUB_REF_COMMIT', 0, 'feat/x'], [9, 'READ_GITHUB_FILE', 0, 'c'.repeat(40)]]);
+  } finally {
+    context.fetchText = realFetchText;
+    delete context.chrome.tabs;
+  }
+  console.log("   ✓ Private repositories read through the user's GitHub page verified.\n");
+}
+
+Promise.all(asyncChecks).then(privateRepositoryChecks).then(() => {
   console.log("   ✓ Rewrite replay verified.\n");
   if (notRun.length) {
     console.log(`   ! NOT RUN (${notRun.length}), for want of a working sandbox here. LEAN_LENS_REQUIRE_SANDBOX=1 makes each a failure:`);

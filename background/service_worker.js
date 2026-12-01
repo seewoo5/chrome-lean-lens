@@ -960,14 +960,23 @@ function getRefCommit(owner, repo, ref) {
   const key = `${owner}/${repo}@${ref}`;
   const cached = refCommitCache.get(key);
   if (cached && cached.until > Date.now()) return cached.value;
-  const value = fetchText(`https://api.github.com/repos/${at}/commits/${name}`, 5000, { headers: { Accept: 'application/vnd.github.sha' } })
+  const entry = { value: null, until: Date.now() + 5 * 60 * 1000 };
+  entry.value = fetchText(`https://api.github.com/repos/${at}/commits/${name}`, 5000, { headers: { Accept: 'application/vnd.github.sha' } })
     .then((t) => {
       const sha = t && t.trim();
       return sha && /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+    })
+    // The API answers about public repositories only: a GitHub page of the user's asks for the
+    // others, as GitHub's own pages do.
+    .then((sha) => sha || askGitHubPage({ action: 'GITHUB_REF_COMMIT', owner, repo, ref })
+      .then((res) => (res && typeof res.sha === 'string' && /^[0-9a-f]{40}$/.test(res.sha) ? res.sha : null)))
+    .then((sha) => {
+      if (!sha) entry.until = Date.now() + 30000; // asked again soon
+      return sha;
     });
   if (refCommitCache.size > 100) refCommitCache.delete(refCommitCache.keys().next().value);
-  refCommitCache.set(key, { value, until: Date.now() + 5 * 60 * 1000 });
-  return value;
+  refCommitCache.set(key, entry);
+  return entry.value;
 }
 
 async function getFileText(fileRef) {
@@ -1001,15 +1010,21 @@ let readerTab = null;
 
 /** A file read by the content script of the user's GitHub tab (with its session), or null. */
 function readThroughPage(owner, repo, sha, path) {
+  return askGitHubPage({ action: 'READ_GITHUB_FILE', owner, repo, sha, path })
+    .then((res) => (res && typeof res.text === 'string' ? res.text : null));
+}
+
+/** The answer of the content script of the user's GitHub tab to `message`, or null. */
+function askGitHubPage(message) {
   if (readerTab === null || !chrome.tabs || typeof chrome.tabs.sendMessage !== 'function') return Promise.resolve(null);
   const tab = readerTab;
   return new Promise((resolve) => {
     const timer = setTimeout(() => resolve(null), 10000);
     try {
-      chrome.tabs.sendMessage(tab, { action: 'READ_GITHUB_FILE', owner, repo, sha, path }, { frameId: 0 }, (res) => {
+      chrome.tabs.sendMessage(tab, message, { frameId: 0 }, (res) => {
         clearTimeout(timer);
         if (chrome.runtime.lastError) { if (readerTab === tab) readerTab = null; resolve(null); return; }
-        resolve(res && typeof res.text === 'string' ? res.text : null);
+        resolve(res || null);
       });
     } catch (err) {
       clearTimeout(timer);

@@ -1631,13 +1631,57 @@
       if (found) return found;
     }
     // The branch picker: `aria-label="feature/x branch"` (or `… tag`).
+    let page = null;
     for (const button of document.querySelectorAll('button.ref-selector-class[aria-label], [data-testid="anchor-button"][aria-label]')) {
       const named = button.getAttribute('aria-label').match(/^(.+) (?:branch|tag)$/);
-      const page = named && at(named[1], null);
-      if (page) return page;
+      page = named && at(named[1], null);
+      if (page) break;
     }
-    const slash = rest.indexOf('/');
-    return slash > 0 ? at(rest.slice(0, slash), null) : null;
+    if (!page) {
+      const slash = rest.indexOf('/');
+      page = slash > 0 ? at(rest.slice(0, slash), null) : null;
+    }
+    return page ? withRefCommit(page) : null;
+  }
+
+  // The commits of file pages' refs where the page does not name it (GitHub leaves its data out
+  // of the page for a signed-in reader): asked of GitHub by the page, with the reader's session,
+  // as GitHub's own pages ask it, so that a private repository's are found too. (Its API, which
+  // the background asks otherwise, answers about public repositories only.)
+  const refCommits = new Map(); // `owner/repo@ref` → { sha, asking }
+
+  /** `page` with the commit its ref is at once known; `pending` while it is being asked. */
+  function withRefCommit(page) {
+    const key = `${page.owner}/${page.repo}@${page.ref}`;
+    if (!refCommits.has(key)) askRefCommit(key, page);
+    const known = refCommits.get(key);
+    if (known && known.sha) page.sha = known.sha;
+    page.pending = Boolean(known && known.asking);
+    return page;
+  }
+
+  /**
+   * Ask GitHub where `page.ref` is (`/owner/repo/latest-commit/<ref>`: the ref's latest commit).
+   * When the answer comes, the page is told (`lean-lens:page-commit`), to read its files again.
+   */
+  function askRefCommit(key, page) {
+    if (typeof fetch !== 'function' || typeof document === 'undefined' || typeof CustomEvent !== 'function') return;
+    const parts = [page.owner, page.repo, ...page.ref.split('/')];
+    if (parts.some((part) => !part || part === '.' || part === '..')) return;
+    const entry = { sha: null, asking: true };
+    refCommits.set(key, entry);
+    const [owner, repo, ...ref] = parts.map(encodeURIComponent);
+    fetch(`/${owner}/${repo}/latest-commit/${ref.join('/')}`, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        const oid = data && data.oid;
+        if (typeof oid === 'string' && /^[0-9a-f]{40}$/.test(oid)) entry.sha = oid;
+      }, () => { /* not known: the background asks GitHub's API, then this page */ })
+      .then(() => {
+        entry.asking = false;
+        blobCache.until = 0;
+        document.dispatchEvent(new CustomEvent('lean-lens:page-commit'));
+      });
   }
 
   /**
