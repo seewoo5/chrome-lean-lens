@@ -12,7 +12,7 @@
 
   const esc = (str) => String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-  /** The Lean file pages this page shows: `{owner, repo, pr?, sha, baseSha?, side, path}` each. */
+  /** The Lean file pages this page shows: `{owner, repo, pr?, ref?, sha, baseSha?, side, path}` each. */
   function pageFiles() {
     const ctx = window.VersoBinderContext;
     const pr = location.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/(\d+)/);
@@ -22,10 +22,10 @@
         owner: pr[1], repo: pr[2], pr: pr[3], sha: rev.head, baseSha: rev.base, side: 'right', path
       }));
     }
-    // A file page: `/owner/repo/blob/<ref>/<path>` (the ref and path are fetched as one).
-    const blob = location.pathname.match(/^\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+\.lean)$/);
-    if (blob) {
-      return [{ owner: blob[1], repo: blob[2], sha: decodeURIComponent(blob[3]), side: 'right', path: decodeURIComponent(blob[4]) }];
+    // A file page: `/owner/repo/blob/<ref>/<path>`, on any branch (a name with slashes too).
+    const blob = ctx && ctx.blobPage ? ctx.blobPage() : null;
+    if (blob && /\.lean$/.test(blob.path)) {
+      return [{ owner: blob.owner, repo: blob.repo, ref: blob.ref, sha: blob.sha, side: 'right', path: blob.path }];
     }
     return [];
   }

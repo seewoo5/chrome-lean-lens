@@ -192,7 +192,13 @@
       let textNode = null;
       let offset = 0;
 
-      if (document.caretRangeFromPoint) {
+      const inView = this.codeViewCaret(event.target, event.clientX, event.clientY);
+      if (inView) {
+        range = document.createRange();
+        range.setStart(inView.node, inView.offset);
+        textNode = inView.node;
+        offset = inView.offset;
+      } else if (document.caretRangeFromPoint) {
         range = document.caretRangeFromPoint(event.clientX, event.clientY);
         if (range) {
           textNode = range.startContainer;
@@ -217,7 +223,7 @@
       }
 
       // 1. Try resolving using full code line container (handles multi-span dotted tokens)
-      const lineContainer = event.target.closest(LINE_CONTAINERS) || textNode.parentElement;
+      const lineContainer = inView ? inView.line : (event.target.closest(LINE_CONTAINERS) || textNode.parentElement);
 
       if (lineContainer && range) {
         try {
@@ -271,6 +277,72 @@
     }
 
     /**
+     * GitHub's code view (a file page) draws the code under a transparent textarea and keeps the
+     * code itself out of the pointer's reach (`pointer-events: none`), so the browser finds no
+     * text at a point over it. For a point on that textarea: the line `#LC<n>` drawn there and
+     * the place in its text, found from where the lines and characters are drawn, as
+     * `{ line, node, offset }` (`offset` in the text node `node`); or null.
+     */
+    static codeViewCaret(target, x, y) {
+      if (!target || target.id !== 'read-only-cursor-text-area' || typeof document === 'undefined') return null;
+      let view = target.parentElement;
+      while (view && !view.querySelector('.react-code-lines')) view = view.parentElement;
+      const lines = view ? view.querySelectorAll('.react-code-lines [id^="LC"]') : [];
+      // The line: lines are drawn top to bottom (only some, in a long file).
+      let lo = 0;
+      let hi = lines.length - 1;
+      let line = null;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const r = lines[mid].getBoundingClientRect();
+        if (y < r.top) hi = mid - 1;
+        else if (y >= r.bottom) lo = mid + 1;
+        else { line = lines[mid]; break; }
+      }
+      if (!line) return null;
+      // Its characters, each with the text node it is in.
+      const chars = [];
+      const walker = document.createTreeWalker(line, 4 /* NodeFilter.SHOW_TEXT */);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        for (let k = 0; k < n.data.length; k++) chars.push([n, k]);
+      }
+      if (!chars.length) return { line, node: line, offset: 0 };
+      const range = document.createRange();
+      const box = (i) => {
+        range.setStart(chars[i][0], chars[i][1]);
+        range.setEnd(chars[i][0], chars[i][1] + 1);
+        return range.getBoundingClientRect();
+      };
+      // The boundary nearest the point, as the browser's own caret would be: before the
+      // character over whose left half it is, after one over whose right half.
+      const at = (i, after) => (after && i + 1 < chars.length ? { line, node: chars[i + 1][0], offset: chars[i + 1][1] }
+        : after ? { line, node: chars[i][0], offset: chars[i][1] + 1 } : { line, node: chars[i][0], offset: chars[i][1] });
+      const wrapped = line.getBoundingClientRect().height > 1.5 * box(0).height;
+      if (wrapped) {
+        // A wrapped line: the characters drawn in the point's row.
+        let best = null;
+        for (let i = 0; i < chars.length; i++) {
+          const r = box(i);
+          if (y < r.top || y >= r.bottom) continue;
+          if (x < r.left) return best || at(i, false);
+          best = at(i, x >= (r.left + r.right) / 2);
+          if (x < r.right) return best;
+        }
+        return best || at(chars.length - 1, true);
+      }
+      lo = 0;
+      hi = chars.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const r = box(mid);
+        if (x < r.left) hi = mid - 1;
+        else if (x >= r.right) lo = mid + 1;
+        else return at(mid, x >= (r.left + r.right) / 2);
+      }
+      return lo >= chars.length ? at(chars.length - 1, true) : at(lo, false);
+    }
+
+    /**
      * Where a click is in a line of code: `{ container, offset, textNode }`, with `offset`
      * counted in the text of the line's container (a diff marker included, as `markerLength`
      * says); or null when the point is not in a line of code. A point past the end of a line
@@ -279,7 +351,11 @@
     static caretFromEvent(event) {
       let node = null;
       let offset = 0;
-      if (document.caretRangeFromPoint) {
+      const inView = this.codeViewCaret(event.target, event.clientX, event.clientY);
+      if (inView) {
+        node = inView.node;
+        offset = inView.offset;
+      } else if (document.caretRangeFromPoint) {
         const range = document.caretRangeFromPoint(event.clientX, event.clientY);
         if (range) { node = range.startContainer; offset = range.startOffset; }
       } else if (document.caretPositionFromPoint) {
@@ -288,7 +364,7 @@
       }
       if (!node) return null;
       const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
-      const container = (el && el.closest && el.closest(LINE_CONTAINERS)) ||
+      const container = (inView && inView.line) || (el && el.closest && el.closest(LINE_CONTAINERS)) ||
         (event.target && event.target.closest && event.target.closest(LINE_CONTAINERS));
       if (!container || !container.contains(node)) return null;
       const before = document.createRange();
@@ -470,6 +546,9 @@
      */
     static isInsideLeanContext(element) {
       if (!element || typeof element.closest !== 'function') return false; // the document itself
+
+      // GitHub's code view of a Lean file: the pointer is on the textarea over the code.
+      if (element.id === 'read-only-cursor-text-area' && /\.lean$/i.test(window.location.pathname)) return true;
 
       // 1. Check for standard GitHub diff lines (classic, split, and new React /changes views)
       const inDiff = element.closest(

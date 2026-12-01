@@ -2,7 +2,7 @@
 
 A Chrome and Firefox extension for reviewing **Lean 4** pull requests. Hover a name, a tactic or a term in a GitHub diff to see its type, docstring, and where it comes from, as you would in your editor. With a Lean backend running, [the InfoView](#the-InfoView) is displayed beside the diff, showing the goal wherever you click.
 
-It works on GitHub's diff views (`/files` and `/changes`) and on file pages.
+It works on GitHub's diff views (`/files` and `/changes`) and on Lean file pages (`/blob/…`) of any branch, tag or commit: hovers, the outline, **Run Lean** and the InfoView all work there too, on the commit the page shows.
 
 ## Install
 
@@ -84,7 +84,7 @@ Lean can run in two places:
 
 1. Start the helper with one of the commands above. It prints an address and a token.
 2. Open the extension's options (in Chrome, right-click its icon → **Options**; in Firefox, `about:addons` → Lean Lens → **Preferences**), switch on **Use the local helper**, and paste the address and token. They save as you type; **Test Connection** checks them.
-3. On a pull request, hover any name and press **Run Lean** in the tooltip. The first time on a repository, the button asks you to allow it.
+3. On a pull request or a Lean file page, hover any name and press **Run Lean** in the tooltip. The first time on a repository, the button asks you to allow it.
 
 The tooltip shows the progress. When the run is done, hovers on those files are Lean's own. Results are kept, so they stay instant afterwards.
 
@@ -143,7 +143,7 @@ node helper/lean-lens-helper.mjs codespaces --delete
 
 ### The InfoView
 
-With the Lean helper switched on, an **InfoView** tab at the right edge of the page is shown. It contains Lean's InfoView: the tactic state, expected type, messages, and widgets at the position you last clicked.
+With the Lean helper switched on, an **InfoView** tab at the right edge of a pull request's page or a Lean file's page is shown. It contains Lean's InfoView: the tactic state, expected type, messages, and widgets at the position you last clicked.
 
 The panel can be widened or narrowed by dragging its left edge, and hidden with **⟩**. Lean keeps running while it is hidden. **Ctrl+Shift+Enter** (**⌘⇧↩** on a Mac) shows or hides it as well, except while typing in a text field such as a review comment.
 

@@ -883,10 +883,15 @@ asyncChecks.push(Promise.all([
 const fetched = [];
 context.getFileText = async (ref) => { fetched.push(ref.path); return fakeFiles[ref.path] || null; };
 asyncChecks.push(context.projectDeclarations({ owner: "AxiomMath", repo: "RogersRamanujan", sha: "abc", paths: ["RogersRamanujan/A.lean"] }).then(ds => {
-  context.getFileText = realGetFileText;
   const plain = JSON.parse(JSON.stringify(ds));
   assert.deepStrictEqual(plain.map(d => `${d.name}${d.inPR ? "*" : ""}`), ["a_thm*", "QTheory.b_thm", "c_def"]);
   assert(!fetched.some(p => p.startsWith("Mathlib/")), "Mathlib imports are left to Loogle");
+  // A file page's file (a branch's): nothing in it is "changed".
+  context.getFileText = async (ref) => fakeFiles[ref.path] || null;
+  return context.projectDeclarations({ owner: "AxiomMath", repo: "RogersRamanujan", ref: "feat/x", sha: "abc", paths: ["RogersRamanujan/C.lean"] });
+}).then(ds => {
+  context.getFileText = realGetFileText;
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(ds)).map(d => `${d.name}${d.inPR ? "*" : ""}`), ["c_def"]);
 }));
 
 // 17. Every message the worker handles works end to end (no network in tests: lookups find nothing).
@@ -5220,8 +5225,9 @@ console.log("24. Testing the commits a pull request's page names...");
   const scripts = [];
   const rctx = {
     console, setTimeout, clearTimeout, Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 }, location: { pathname: '' },
-    document: { querySelectorAll: () => scripts }
+    document: { querySelectorAll: (sel) => (sel.startsWith('script') ? scripts : buttons) }
   };
+  const buttons = [];
   rctx.window = rctx; rctx.self = rctx;
   vm.createContext(rctx);
   for (const f of ['content/lean_tokenizer.js', 'content/lean_terms.js', 'content/binder_context.js']) {
@@ -5261,6 +5267,27 @@ console.log("24. Testing the commits a pull request's page names...");
   assert.deepStrictEqual(revisionAt('/o/r/pull/12', `{"route":"/o/r/pull/12","headOid":"${H460}"`), [null, null]);
   assert.deepStrictEqual(revisionAt('/o/r/blob/main/A.lean', conversation(437, H437)), [null, null]);
   console.log("   ✓ Pull request commits verified.\n");
+
+  // A file page on any branch: the ref and the path told apart, and the commit the page shows.
+  const blobAt = (pathname, payloads = [], picker = null) => {
+    buttons.length = 0;
+    if (picker) buttons.push({ getAttribute: () => picker });
+    revisionAt(pathname, ...payloads);
+    const b = rctx.VersoBinderContext.blobPage();
+    return b && [b.ref, b.path, b.sha];
+  };
+  const codeView = (name, path, oid) => ({ payload: { path, refInfo: { name, canEdit: false, currentOid: oid } } });
+  assert.deepStrictEqual(blobAt('/o/r/blob/feat/x/Foo/A.lean', [codeView('feat/x', 'Foo/A.lean', H460)]), ['feat/x', 'Foo/A.lean', H460]);
+  assert.deepStrictEqual(revisionAt('/o/r/blob/feat/x/Foo/A.lean', codeView('feat/x', 'Foo/A.lean', H460)), [H460, null]);
+  // GitHub's data of the file shown before (moved between inside GitHub): the branch picker says the ref.
+  assert.deepStrictEqual(blobAt('/o/r/blob/feat/x/Foo/B.lean', [codeView('feat/x', 'Foo/A.lean', H460)], 'feat/x branch'), ['feat/x', 'Foo/B.lean', null]);
+  assert.deepStrictEqual(blobAt('/o/r/blob/v1.0/A.lean', [], 'v1.0 tag'), ['v1.0', 'A.lean', null]);
+  // Nothing says: the first part is the ref. A commit in the address is the commit.
+  assert.deepStrictEqual(blobAt('/o/r/blob/main/Foo%20Bar/A.lean'), ['main', 'Foo Bar/A.lean', null]);
+  assert.deepStrictEqual(blobAt(`/o/r/blob/${H437}/A.lean`), [H437, 'A.lean', H437]);
+  assert.strictEqual(blobAt('/o/r/pull/3/files'), null);
+  buttons.length = 0;
+  console.log("   ✓ File pages on any branch verified.\n");
 }
 
 // 25. The infoview: Lean's server kept running by the helper, the page that is its editor, and

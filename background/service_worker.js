@@ -906,6 +906,7 @@ async function lookupFileVariable(token, fileRef) {
 
 const fileTextCache = new Map(); // key → Promise<string|null>
 const prRevisionCache = new Map(); // owner/repo#pr → Promise<{head, base}|null>
+const refCommitCache = new Map(); // owner/repo@ref → { value: Promise<sha|null>, until }
 
 async function fetchText(url, ms = 5000, init = {}) {
   const controller = new AbortController();
@@ -947,12 +948,30 @@ function getPrRevision(owner, repo, pr) {
   return prRevisionCache.get(key);
 }
 
+/**
+ * The commit a branch or tag `ref` of a repository is at (a file page that does not say which
+ * it shows), or null. Asked again after a few minutes: a branch moves.
+ */
+function getRefCommit(owner, repo, ref) {
+  if (/^[0-9a-f]{40}$/.test(String(ref))) return Promise.resolve(ref);
+  const at = githubPath(owner, repo);
+  const name = githubPath(ref);
+  if (!at || !name) return Promise.resolve(null);
+  const key = `${owner}/${repo}@${ref}`;
+  const cached = refCommitCache.get(key);
+  if (cached && cached.until > Date.now()) return cached.value;
+  const value = fetchText(`https://api.github.com/repos/${at}/commits/${name}`, 5000, { headers: { Accept: 'application/vnd.github.sha' } })
+    .then((t) => {
+      const sha = t && t.trim();
+      return sha && /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+    });
+  if (refCommitCache.size > 100) refCommitCache.delete(refCommitCache.keys().next().value);
+  refCommitCache.set(key, { value, until: Date.now() + 5 * 60 * 1000 });
+  return value;
+}
+
 async function getFileText(fileRef) {
-  let sha = fileRef.sha;
-  if (!sha && fileRef.pr) {
-    const rev = await getPrRevision(fileRef.owner, fileRef.repo, fileRef.pr);
-    sha = rev && (fileRef.side === 'left' ? rev.base : rev.head);
-  }
+  const sha = await commitOf(fileRef);
   if (!sha || !fileRef.path) return null;
   const repoPath = githubPath(fileRef.owner, fileRef.repo);
   const filePath = githubPath(sha, ...String(fileRef.path).split('/'));
@@ -997,17 +1016,15 @@ function projectDeclaration(name, fileRef) {
   return list.find(d => d.name === name) || list.find(d => d.name.endsWith('.' + name)) || null;
 }
 
-async function projectDeclarations({ owner, repo, pr, sha, paths }) {
+async function projectDeclarations({ owner, repo, pr, ref, sha, paths }) {
   const scanner = self.LeanPRScanner;
   if (!scanner || !paths || !paths.length) return [];
-  if (!sha && pr) {
-    const rev = await getPrRevision(owner, repo, pr);
-    sha = rev && rev.head;
-  }
+  if (!sha) sha = await commitOf({ owner, repo, pr, ref, side: 'right' });
   if (!sha) return [];
   const isMathlib = /^leanprover-community\/mathlib4?$/i.test(`${owner}/${repo}`);
   const roots = new Set(paths.map(p => p.split('/')[0].replace(/\.lean$/, '')));
-  const changed = new Set(paths);
+  // (A file page's file, on a branch, is changed by nothing.)
+  const changed = new Set(ref ? [] : paths);
   const queue = paths.filter(p => p.endsWith('.lean'));
   const seen = new Set();
   const decls = [];
@@ -1675,11 +1692,14 @@ function shortHash(text) {
 /** Which helper `settings` name: its address and (a hash of) its token. */
 const helperKey = (settings) => `${settings.helperUrl || ''}\u0000${shortHash(String(settings.helperToken || ''))}`;
 
+/** The commit `fileRef` is at: its own, its pull request's side, or its branch's (a file page). */
 async function commitOf(fileRef) {
   if (fileRef.sha) return fileRef.sha;
-  if (!fileRef.pr) return null;
-  const rev = await getPrRevision(fileRef.owner, fileRef.repo, fileRef.pr);
-  return rev && (fileRef.side === 'left' ? rev.base : rev.head);
+  if (fileRef.pr) {
+    const rev = await getPrRevision(fileRef.owner, fileRef.repo, fileRef.pr);
+    return rev && (fileRef.side === 'left' ? rev.base : rev.head);
+  }
+  return typeof fileRef.ref === 'string' && fileRef.ref ? getRefCommit(fileRef.owner, fileRef.repo, fileRef.ref) : null;
 }
 
 /**

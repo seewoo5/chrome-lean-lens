@@ -488,7 +488,7 @@
         return Object.assign(view, { dot: 'error', status: 'Lean could not be started', intro: said, button: target ? { label: 'Try again', allow: false } : null });
       }
       if (!target) {
-        return Object.assign(view, { intro: 'Click in the Lean code of a pull request to choose where the infoview looks.' });
+        return Object.assign(view, { intro: 'Click in the Lean code on the page to choose where the infoview looks.' });
       }
       const ended = this.ended;
       return Object.assign(view, {

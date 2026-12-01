@@ -1,6 +1,7 @@
 /**
- * Lean's infoview in a panel at the right of a pull request's page, when the local helper is
- * in use: the goals and messages at a cursor, as an editor shows them beside the file.
+ * Lean's infoview in a panel at the right of a pull request's page, or of a Lean file's page on
+ * any branch, when the local helper is in use: the goals and messages at a cursor, as an editor
+ * shows them beside the file.
  *
  * The panel holds an extension page (infoview/host.html), which talks to the helper and shows
  * the infoview. This script is the part on GitHub's page: the tab that opens and hides the
@@ -110,8 +111,11 @@
     pageInfo() {
       const ctx = window.VersoBinderContext;
       const scanner = window.LeanPRScanner;
+      if (!ctx || !scanner) return null;
+      const blob = ctx.blobPage ? ctx.blobPage() : null;
+      if (blob) return this.blobInfo(blob);
       const pr = location.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/(\d+)/);
-      if (!pr || !ctx || !scanner) return null;
+      if (!pr) return null;
       const files = scanner.filePaths();
       if (!files.length) return null;
       // (The outline knows which file is in the middle of the window.)
@@ -133,6 +137,26 @@
         owner: pr[1], name: pr[2], repo: `${pr[1]}/${pr[2]}`, pr: pr[3], sha,
         files, current: inView && files.includes(inView.path) ? inView.path : files[0]
       };
+    }
+
+    /**
+     * A Lean file's page, on any branch: `{repo, sha, current, files}` with no `pr` (Lean runs on
+     * the commit alone), or null for another kind of file.
+     */
+    blobInfo(blob) {
+      if (!/\.lean$/.test(blob.path)) return null;
+      const key = `${blob.owner}/${blob.repo}@${blob.rest}`;
+      const sha = blob.sha || this.commits.get(key) || null;
+      if (!sha && !this.commits.has(key)) {
+        // The page does not name its commit: GitHub is asked what the branch is at, once.
+        this.commits.set(key, null);
+        send({ action: 'PAGE_COMMIT', fileRef: { owner: blob.owner, repo: blob.repo, ref: blob.ref, side: 'right' } }).then((res) => {
+          if (!res || !res.sha) return;
+          this.commits.set(key, res.sha);
+          this.refresh(this.enabled);
+        });
+      }
+      return { owner: blob.owner, name: blob.repo, repo: `${blob.owner}/${blob.repo}`, sha, files: [blob.path], current: blob.path };
     }
 
     /** Show the tab when the helper is in use and the page has Lean files; hide it otherwise. */
@@ -370,6 +394,7 @@
         note.textContent = 'That line is not in the pull request’s version';
         return;
       }
+      // (On a file page whose commit was asked of GitHub, the page's answer.)
       const sha = at.ref.sha || this.page.sha;
       if (!sha) return;
       note.textContent = '';

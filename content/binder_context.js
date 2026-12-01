@@ -291,7 +291,9 @@
       if (!lineEl) continue;
       const fileEl = lineEl.closest(FILE_SELECTORS) || document;
       const onDeletion = isDeletion(lineEl);
-      const all = Array.from(fileEl.querySelectorAll(sel)).filter(l => l === lineEl || isDeletion(l) === onDeletion);
+      // (A file page's line numbers are `.react-code-text` too.)
+      const all = Array.from(fileEl.querySelectorAll(sel)).filter(l => (l === lineEl || isDeletion(l) === onDeletion) &&
+        !(l.classList && l.classList.contains('react-line-number')));
       const idx = all.indexOf(lineEl);
       if (idx === -1) continue;
       return { els: all, idx, text: (l) => l.textContent || '' };
@@ -1579,12 +1581,75 @@
   let revisionCache = { key: null, head: null, base: null };
 
   /**
+   * A file page (`/owner/repo/blob/<ref>/<path>`): `{owner, repo, ref, path, sha, rest}`, or null
+   * on any other page. The ref and the path are one string in the address (a branch's name can
+   * have slashes in it): they are told apart by GitHub's data in the page when it is about this
+   * address (it may be a page shown before, after moving inside GitHub), else by the branch
+   * picker's name, else at the first slash. `sha` is the commit the page shows when the page says
+   * (or the ref is one), else null: the background then asks GitHub what `ref` is now.
+   */
+  function blobPage() {
+    if (typeof location === 'undefined') return null;
+    const m = location.pathname.match(/^\/([^/]+)\/([^/]+)\/blob\/(.+)$/);
+    if (!m) return null;
+    let rest;
+    try { rest = m[3].split('/').map(decodeURIComponent).join('/'); } catch (err) { return null; }
+    if (blobCache.key === location.pathname && blobCache.until > Date.now()) return blobCache.page;
+    const page = blobPageFor(m[1], m[2], rest);
+    // What GitHub's data or the address itself says holds; a guess is looked at again soon
+    // (the branch picker may not be there yet).
+    blobCache = { key: location.pathname, page, until: page && page.sha ? Infinity : Date.now() + 2000 };
+    return page;
+  }
+
+  let blobCache = { key: null, page: null, until: 0 };
+
+  function blobPageFor(owner, repo, rest) {
+    const at = (ref, sha) => {
+      const path = rest.startsWith(`${ref}/`) ? rest.slice(ref.length + 1) : null;
+      return path ? { owner, repo, ref, path, sha: sha || null, rest } : null;
+    };
+    const hex = rest.match(/^([0-9a-f]{40})\//);
+    if (hex) return at(hex[1], hex[1]);
+    // GitHub's own data: `"path":…` with `"refInfo":{"name":…,"currentOid":…}`.
+    for (const sc of document.querySelectorAll('script[type="application/json"]')) {
+      const text = sc.textContent || '';
+      if (!text.includes('"refInfo"')) continue;
+      let data;
+      try { data = JSON.parse(text); } catch (err) { continue; }
+      let found = null;
+      const walk = (node, depth) => {
+        if (found || !node || typeof node !== 'object' || depth > 32) return;
+        const info = node.refInfo;
+        if (info && typeof info === 'object' && typeof info.name === 'string' && typeof node.path === 'string') {
+          const page = at(info.name, /^[0-9a-f]{40}$/.test(info.currentOid || '') ? info.currentOid : null);
+          if (page && page.path === node.path) { found = page; return; }
+        }
+        for (const value of Object.values(node)) walk(value, depth + 1);
+      };
+      walk(data, 0);
+      if (found) return found;
+    }
+    // The branch picker: `aria-label="feature/x branch"` (or `… tag`).
+    for (const button of document.querySelectorAll('button.ref-selector-class[aria-label], [data-testid="anchor-button"][aria-label]')) {
+      const named = button.getAttribute('aria-label').match(/^(.+) (?:branch|tag)$/);
+      const page = named && at(named[1], null);
+      if (page) return page;
+    }
+    const slash = rest.indexOf('/');
+    return slash > 0 ? at(rest.slice(0, slash), null) : null;
+  }
+
+  /**
    * Head/base commit of the PR on this page, from GitHub's embedded JSON (null where the page
    * does not say; the background then asks GitHub). Only what is said of this PR counts: after
    * moving from one pull request to another inside GitHub, the page can still hold the data of
-   * the one shown before, and a page can name other pull requests too.
+   * the one shown before, and a page can name other pull requests too. On a file page, `head` is
+   * the commit it shows, and `base` null.
    */
   function pageRevision() {
+    const blob = blobPage();
+    if (blob) return { key: location.pathname, head: blob.sha, base: null };
     const key = location.pathname.split('/').slice(0, 5).join('/');
     if (revisionCache.key === key) return revisionCache;
     const m = location.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/(\d+)/);
@@ -1651,6 +1716,9 @@
   }
 
   function lineFor(el) {
+    // A file page's line: `#LC12` (a `div` of the code view, or the classic view's cell).
+    const lc = el.closest('[id^="LC"]');
+    if (lc && /^LC\d+$/.test(lc.id)) return { line: parseInt(lc.id.slice(2), 10), side: 'right' };
     const cell = el.closest('td, [role="gridcell"]');
     if (cell && cell.hasAttribute('data-line-number')) {
       return {
@@ -1672,10 +1740,20 @@
     return { line: parseInt(numCell.getAttribute('data-line-number'), 10), side: deleted ? 'left' : 'right' };
   }
 
-  /** { owner, repo, pr, sha, side, path, line } for the hovered node on a PR page, or null. */
+  /**
+   * `{ owner, repo, pr, sha, side, path, line }` for the hovered node on a PR page; on a file
+   * page `{ owner, repo, ref, sha, side: 'right', path, line }` (no `pr`, `sha` possibly null);
+   * or null.
+   */
   function fileRefFromDom(node) {
     const el = node && (node.nodeType === 1 ? node : node.parentElement);
     if (!el || !el.closest) return null;
+    const blob = blobPage();
+    if (blob) {
+      const pos = lineFor(el);
+      if (!pos || !pos.line) return null;
+      return { owner: blob.owner, repo: blob.repo, ref: blob.ref, sha: blob.sha, side: 'right', path: blob.path, line: pos.line };
+    }
     const m = location.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/(\d+)/);
     if (!m) return null;
     const pos = lineFor(el);
@@ -1700,7 +1778,7 @@
     replayChanges, describeReplay, inferPending, applicationTypeFrom, applyArgs, residualSignature,
     displayType, leanSignature, annotateText, freeNamesInText, declaredTypeBefore, receiverResultType,
     termChain, parenReceiver, applicationHead, typeHead, inferReceiverNamespace, declarationContext,
-    contextFromDom, fileRefFromDom, pageRevision, versoAbove,
+    contextFromDom, fileRefFromDom, pageRevision, blobPage, versoAbove,
     // For term_hover.js.
     internal: {
       DECL_START, LINE_SELECTORS, ROW_SEL, domLineEls, lineFor, headerEnd, inferPending, localType, localVariableInfo,

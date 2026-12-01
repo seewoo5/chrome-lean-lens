@@ -83,20 +83,26 @@
   let indexedPage = null;
 
   function indexProjectFiles() {
-    const m = location.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/(\d+)/);
     const ctx = window.VersoBinderContext;
-    if (!m || !ctx || !window.LeanPRScanner) return;
-    const page = `${m[1]}/${m[2]}#${m[3]}`;
+    if (!ctx || !window.LeanPRScanner) return;
+    // A pull request's files; or a file page's file (on any branch), with what it imports.
+    const m = location.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/(\d+)/);
+    const blob = !m && ctx.blobPage ? ctx.blobPage() : null;
+    if (!m && !(blob && /\.lean$/.test(blob.path))) return;
+    const page = m ? `${m[1]}/${m[2]}#${m[3]}` : `${blob.owner}/${blob.repo}@${blob.rest}`;
     if (indexedPage !== page) { indexedPage = page; indexedPaths.clear(); }
-    const paths = window.LeanPRScanner.filePaths().filter(p => !indexedPaths.has(p));
+    const paths = (m ? window.LeanPRScanner.filePaths() : [blob.path]).filter(p => !indexedPaths.has(p));
     if (!paths.length) return;
     paths.forEach(p => indexedPaths.add(p));
     const rev = ctx.pageRevision();
-    const request = sendMessageP({ action: 'PROJECT_DECLARATIONS', owner: m[1], repo: m[2], pr: m[3], sha: rev.head, paths })
+    const where = m ? { owner: m[1], repo: m[2], pr: m[3] } : { owner: blob.owner, repo: blob.repo, ref: blob.ref };
+    const request = sendMessageP(Object.assign({ action: 'PROJECT_DECLARATIONS', sha: rev.head, paths }, where))
       .then((res) => { if (res && res.declarations) window.LeanPRScanner.addDeclarations(res.declarations); })
       .finally(() => { if (projectIndex === request) projectIndex = null; });
     projectIndex = request;
   }
+
+  let diffWatcher = null;
 
   /**
    * Initialize PR diff scanning on GitHub.
@@ -110,8 +116,10 @@
     refreshOutline();
     refreshInfoview();
 
-    // Re-scan when GitHub mounts new virtualized diff chunks
-    const observer = new MutationObserver((mutations) => {
+    // Re-scan when GitHub mounts new virtualized diff chunks (one watcher, kept across the
+    // pages GitHub moves between without loading anew).
+    if (diffWatcher) return;
+    const observer = diffWatcher = new MutationObserver((mutations) => {
       let shouldRescan = false;
       for (const m of mutations) {
         if (m.addedNodes && m.addedNodes.length > 0) {
@@ -932,14 +940,15 @@
   }
 
   /**
-   * Run Lean on this pull request's Lean files (only ever from a click on the tooltip's button):
-   * the hovered file, and on the pull request's own side the other files it changes.
+   * Run Lean on this page's Lean files (only ever from a click on the tooltip's button): the
+   * hovered file, and on a pull request's own side the other files it changes. (On a file page,
+   * of any branch, the file alone, at the commit the page shows.)
    */
   function runLean(tokenInfo, exact) {
     const fileRef = exact.fileRef;
     if (!fileRef) return;
     const paths = new Set([fileRef.path]);
-    if (fileRef.side !== 'left' && window.LeanPRScanner) window.LeanPRScanner.filePaths().forEach((path) => paths.add(path));
+    if (fileRef.pr && fileRef.side !== 'left' && window.LeanPRScanner) window.LeanPRScanner.filePaths().forEach((path) => paths.add(path));
     sendMessageP({
       action: 'HELPER_RUN', owner: fileRef.owner, repo: fileRef.repo, pr: fileRef.pr, sha: exact.sha,
       // The pull request's own commit, or the base it is compared with: the helper keeps the two
@@ -1331,6 +1340,13 @@
     document.addEventListener('turbo:load', handleNavigation);
     document.addEventListener('pjax:end', handleNavigation);
     window.addEventListener('popstate', handleNavigation);
+    // GitHub's code view moves between files (and branches) without any of those events.
+    let shownPath = location.pathname;
+    new MutationObserver(() => {
+      if (location.pathname === shownPath) return;
+      shownPath = location.pathname;
+      handleNavigation();
+    }).observe(document.body, { childList: true, subtree: true });
   }
 
   /**
