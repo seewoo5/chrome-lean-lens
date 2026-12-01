@@ -979,11 +979,43 @@ async function getFileText(fileRef) {
   const key = `${fileRef.owner}/${fileRef.repo}@${sha}:${fileRef.path}`;
   if (!fileTextCache.has(key)) {
     if (fileTextCache.size > 300) fileTextCache.delete(fileTextCache.keys().next().value);
-    fileTextCache.set(key, fetchText(`https://raw.githubusercontent.com/${repoPath}/${filePath}`)
+    const value = fetchText(`https://raw.githubusercontent.com/${repoPath}/${filePath}`)
       // Private repositories: github.com's raw endpoint with the user's GitHub session.
-      .then(t => t !== null ? t : fetchText(`https://github.com/${repoPath}/raw/${filePath}`, 8000, { credentials: 'include' })));
+      .then(t => t !== null ? t : fetchText(`https://github.com/${repoPath}/raw/${filePath}`, 8000, { credentials: 'include' }))
+      // That session does not always reach this worker's requests: then a GitHub page of the
+      // user's reads the file, as GitHub's own "Raw" link would.
+      .then(t => t !== null ? t : readThroughPage(fileRef.owner, fileRef.repo, sha, fileRef.path))
+      .then((t) => {
+        // Not read (a file that is not there, or no GitHub page to ask yet): asked again in a while.
+        if (t === null) setTimeout(() => { if (fileTextCache.get(key) === value) fileTextCache.delete(key); }, 30000);
+        return t;
+      });
+    fileTextCache.set(key, value);
   }
   return fileTextCache.get(key);
+}
+
+// The GitHub tab whose content script last asked something, which reads files of private
+// repositories for the worker (see `readThroughPage`).
+let readerTab = null;
+
+/** A file read by the content script of the user's GitHub tab (with its session), or null. */
+function readThroughPage(owner, repo, sha, path) {
+  if (readerTab === null || !chrome.tabs || typeof chrome.tabs.sendMessage !== 'function') return Promise.resolve(null);
+  const tab = readerTab;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), 10000);
+    try {
+      chrome.tabs.sendMessage(tab, { action: 'READ_GITHUB_FILE', owner, repo, sha, path }, { frameId: 0 }, (res) => {
+        clearTimeout(timer);
+        if (chrome.runtime.lastError) { if (readerTab === tab) readerTab = null; resolve(null); return; }
+        resolve(res && typeof res.text === 'string' ? res.text : null);
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      resolve(null);
+    }
+  });
 }
 
 /** Modules a Lean file imports (`import A.B`, `public import A.B`, `import all A`). */
@@ -2052,6 +2084,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (EXTENSION_PAGE_ONLY.has(request.action) && !fromExtensionPage(sender)) {
     sendResponse({ success: false, error: 'Only the extension\'s own pages may send this' });
     return false;
+  }
+  // (A content script's GitHub tab: the one asked to read files the worker cannot.)
+  if (sender && sender.tab && typeof sender.tab.id === 'number' && /^https:\/\/github\.com\//.test(sender.url || sender.tab.url || '')) {
+    readerTab = sender.tab.id;
   }
   Promise.resolve()
     .then(() => handler(request, sender)) // also catches errors thrown synchronously

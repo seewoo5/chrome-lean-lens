@@ -1364,6 +1364,22 @@
       return true;
     }
 
+    // A file of a repository at a commit, read with the user's GitHub session for the worker
+    // (whose own requests do not always carry it: private repositories). Only a file's raw
+    // text on github.com, from parts that each stay one part of the address.
+    if (request.action === "READ_GITHUB_FILE") {
+      const part = (p) => typeof p === 'string' && p !== '' && p !== '.' && p !== '..';
+      const segments = typeof request.path === 'string' ? request.path.split('/') : [];
+      const ok = [request.owner, request.repo].every(part) && /^[0-9a-f]{40}$/.test(request.sha || '') &&
+        /\.lean$/.test(request.path || '') && segments.every(part);
+      if (!ok) { sendResponse({ text: null }); return false; }
+      const url = `/${[request.owner, request.repo].map(encodeURIComponent).join('/')}/raw/${request.sha}/${segments.map(encodeURIComponent).join('/')}`;
+      fetch(url, { credentials: 'same-origin' })
+        .then((res) => (res.ok ? res.text() : null))
+        .then((text) => sendResponse({ text: typeof text === 'string' && text.length < 8e6 ? text : null }), () => sendResponse({ text: null }));
+      return true;
+    }
+
     if (request.action === "SETTINGS_UPDATED") {
       loadSettings();
       sendResponse({ success: true });
