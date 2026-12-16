@@ -7,7 +7,7 @@
 
 (function () {
   // `theorem foo …`, with attributes and modifiers; group 1 = kind, 2 = name, 3 = the rest.
-  const DECL_REGEX = /^(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+|public\s+|noncomputable\s+|scoped\s+|partial\s+|nonrec\s+|unsafe\s+|meta\s+)*(theorem|lemma|def|inductive|structure|class|abbrev|opaque|instance|alias)\s+([A-Za-z0-9_'.\u0370-\u03FF\u2070-\u209F]+)([\s\S]*)/;
+  const DECL_REGEX = /^(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+|public\s+|noncomputable\s+|scoped\s+|partial\s+|nonrec\s+|unsafe\s+|meta\s+)*(theorem|lemma|def|inductive|structure|class|abbrev|opaque|instance|axiom|alias)\s+([A-Za-z0-9_'.!?\u0370-\u03FF\u1D62-\u1D6A\u1F00-\u1FFF\u2070-\u209F\u2100-\u214F]+)([\s\S]*)/;
   /**
    * A declaration's signature as Lean's hover prints it (`foo (x : ℝ) : P`); aliases as written.
    * `known(name)`: signatures of the declarations before it (for `(tprod R) f` coercions).
@@ -319,7 +319,7 @@
 
   // A command that isn't a declaration we index but ends a `… in` chain (`example`, `instance : …`).
   const OTHER_COMMAND = /^(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|public|noncomputable|scoped|local|partial|nonrec|unsafe|meta)\s+)*(?:example|instance|theorem|lemma|def|abbrev|structure|class|inductive|opaque|axiom|alias|attribute|macro|syntax|notation|elab|infix|infixl|infixr|prefix|postfix)\b/;
-  const SCOPE_OPEN = /^(?:namespace\s+\S+|(?:@\[[^\]]*\]\s*)?(?:(?:noncomputable|public|private)\s+)*section\b)/;
+  const SCOPE_OPEN = /^(?:namespace\s+\S+|mutual\b|(?:@\[[^\]]*\]\s*)?(?:(?:noncomputable|public|private|meta)\s+)*section\b)/;
 
   /**
    * Feed one line to the variable scope. Returns { skip: lines consumed beyond this one,
@@ -361,13 +361,40 @@
     return { docLine: at + 1, fences };
   }
 
+  /** A structure's header without its `extends Foo a, toBar : Bar b`, and those: [{ name, type }]. */
+  function splitExtends(header) {
+    const at = header.search(/(?:^|\s)extends\s/);
+    if (at === -1) return { header, parents: [] };
+    const clause = header.slice(at).replace(/^\s*extends\s+/, '');
+    const sort = clause.search(/:\s*(?:Prop|Type|Sort)\b/); // (`extends Foo a : Prop`)
+    const parts = [''];
+    let depth = 0;
+    for (const ch of sort === -1 ? clause : clause.slice(0, sort)) {
+      if ('([{⦃⟨'.includes(ch)) depth++;
+      else if (')]}⦄⟩'.includes(ch)) depth--;
+      else if (depth === 0 && ch === ',') { parts.push(''); continue; }
+      parts[parts.length - 1] += ch;
+    }
+    return {
+      header: `${header.slice(0, at)} ${sort === -1 ? '' : clause.slice(sort)}`.trim(),
+      parents: parts.map(p => p.replace(/^\s*[\w']+\s*:/, '').trim())
+        .map(type => ({ name: (type.match(/^[@(]*([^\s()]+)/) || [])[1], type })).filter(p => p.name)
+    };
+  }
+  /** What a definition of a type is in turn (`abbrev Admissible d := FullAdmissible d 2`): its fields are that one's. */
+  const standsFor = (kind, after) => {
+    const m = /^(?:def|abbrev)$/.test(kind) && (after || '').match(/^\s*:=\s*[@(]*([^\s()@:,⟨{[]+)/);
+    return m && /^[\p{L}_]/u.test(m[1]) && !/^(?:fun|by|if|match|let|do|show|have|Type|Prop|Sort)$/.test(m[1]) ? [m[1]] : [];
+  };
+  const withParents = (doc, parents) => (parents.length ? [doc, `*Extends ${parents.map(p => `\`${p.type}\``).join(', ')}.*`].filter(Boolean).join('\n\n') : doc);
+
   /**
    * The fields of a `structure … where` whose `where` is on line `whereLine`: each as the
    * projection Lean declares, `S.f {params} (self : S params) : T` (earlier fields in `T` read
    * `self.g`). `vars` are the section variables the structure takes (`variablesFor`): its first
    * parameters. [{ field, decl }].
    */
-  function structureFields(lines, whereLine, header, name, vars, known = null, declLine = whereLine) {
+  function structureFields(lines, whereLine, header, name, vars, known = null, declLine = whereLine, parents = []) {
     const indentOf = (l) => (l.match(/^\s*/) || [''])[0].length;
     // (Fields are indented past the `structure` line; `    Prop where` may be indented too.)
     const base = indentOf(lines[declLine] || '');
@@ -383,6 +410,11 @@
     const seen = [];
     const selfTypes = new Map(); // `self.g` → the type of an earlier field `g`
     const typeOf = (n) => selfTypes.get(n) || (known ? known(n) : null);
+    for (const parent of parents) {
+      const field = `to${parent.name.split('.').pop()}`;
+      const sig = withVariables(asImplicit, `${implicit ? implicit + ' ' : ''}(self : ${applied}) : ${parent.type}`);
+      out.push({ field, decl: { name: `${name}.${field}`, typeSignature: leanStyle('def', `${name}.${field}`, sig, typeOf), signature: sig, docstring: `The \`${parent.name}\` that a \`${name.split('.').pop()}\` extends.`, lineNumber: declLine + 1 } });
+    }
     let doc = '';
     for (let k = whereLine + 1; k < lines.length; k++) {
       const raw = lines[k];
@@ -397,7 +429,7 @@
       }
       if (/^(--|deriving\b|[A-Za-z_][\w']*\s*::\s*$)/.test(t)) continue; // comments, `deriving`, `mk ::`
       const m = t.match(/^\(?([^\s:()]+(?:\s+[^\s:()]+)*)\s*:\s*([\s\S]*?)\)?$/);
-      if (!m || /[^\w'\s\u0370-\u03FF\u2080-\u209C]/.test(m[1])) continue;
+      if (!m || /[^\w'!?\s\u0370-\u03FF\u1D62-\u1D6A\u1F00-\u1FFF\u2080-\u209C\u2100-\u214F]/.test(m[1])) continue;
       let type = m[2];
       // The type continues on deeper lines; a default value `:= …` isn't part of it.
       for (let q = k + 1; q < lines.length && lines[q].trim() && indentOf(lines[q]) > indentOf(raw); q++) { type += ' ' + lines[q].trim(); k = q; }
@@ -445,6 +477,12 @@
       // Keys that only hold a dotted declaration's last component (`tprod` for `lift.tprod`):
       // a declaration of that exact name replaces it.
       this.viaShort = new Set();
+      // Those of whole files: full name → declarations, last part of it → declarations; and the
+      // namespaces they are in.
+      this.byName = new Map();
+      this.byLast = new Map();
+      this.spaces = new Set();
+      this.read = new Set(); // paths of those files
       this.variablesCache = new Map(); // file text → Map(line → variables in scope there)
       this.isScanning = false;
       this.lastScanTime = 0;
@@ -457,6 +495,10 @@
     reset() {
       this.declarations.clear();
       this.viaShort.clear();
+      this.byName.clear();
+      this.byLast.clear();
+      this.spaces.clear();
+      this.read.clear();
       this.scannedFileCount = 0;
     }
 
@@ -645,6 +687,8 @@
           }
           const sigEnd = signatureEnd(rest, kind === 'alias');
           let body = (sigEnd !== -1 ? rest.substring(0, sigEnd) : rest).replace(/\s+/g, ' ').trim();
+          let parents = [];
+          if (kind === 'structure' || kind === 'class') ({ header: body, parents } = splitExtends(body));
           // With the section variables it takes (`gelfandRadiusNorm (K : Type u_1) (L : Type u_2) … (x : L)`).
           if (kind !== 'alias') {
             const theorem = /^(theorem|lemma)$/.test(kind);
@@ -664,7 +708,7 @@
             kind: kind,
             typeSignature: signature,
             signature: body,
-            docstring: currentDocstring || `*Defined locally in this pull request.*`,
+            docstring: withParents(currentDocstring, parents) || `*Defined locally in this pull request.*`,
             module: filePath,
             filePath: filePath,
             lineNumber: lineNum,
@@ -767,11 +811,11 @@
       return all.map(v => ({ name: v.name, bi: v.bi, type: v.type === null ? null : named(v.type) }));
     }
 
-    scanSource(text, filePath) {
+    scanSource(text, filePath, module = filePath.replace(/\.lean$/, '').replace(/\//g, '.')) {
       const lines = text.split('\n');
-      const module = filePath.replace(/\.lean$/, '').replace(/\//g, '.');
       const frames = [];
       const decls = [];
+      let mutual = null; // the `mutual` block it is in: { since: its line, depth }
       const known = new Map(); // name → signature of the declarations so far
       const vscope = new VariableScope();
       const lineAt = (j) => (j < lines.length ? lines[j] : null);
@@ -801,8 +845,20 @@
         if (!t || t.startsWith('--')) continue;
         let m = t.match(/^namespace\s+(\S+)/);
         if (m) { frames.push(m[1]); doc = ''; vscope.declared(); vscope.push(); continue; }
-        if (/^(?:@\[[^\]]*\]\s*)?(?:(?:noncomputable|public|private)\s+)*section\b/.test(t)) { frames.push(null); vscope.declared(); vscope.push(); continue; }
-        if (/^end\b/.test(t)) { frames.pop(); vscope.declared(); vscope.pop(); continue; }
+        if (SCOPE_OPEN.test(t)) {
+          frames.push(null);
+          if (/^mutual\b/.test(t)) mutual = { since: i + 1, depth: frames.length };
+          vscope.declared();
+          vscope.push();
+          continue;
+        }
+        if (/^end\b/.test(t)) {
+          if (mutual && mutual.depth === frames.length) mutual = null;
+          frames.pop();
+          vscope.declared();
+          vscope.pop();
+          continue;
+        }
         const scoped = trackScope(vscope, t, lineAt, i);
         if (scoped) {
           i += scoped.skip;
@@ -824,6 +880,8 @@
         let body = (sigEnd !== -1 ? rest.substring(0, sigEnd) : rest).replace(/\s+/g, ' ').trim();
         let after = '';
         let vars = [];
+        let parents = [];
+        if (kind === 'structure' || kind === 'class') ({ header: body, parents } = splitExtends(body));
         const header = body;
         if (kind !== 'alias') {
           const theorem = /^(theorem|lemma)$/.test(kind);
@@ -837,16 +895,19 @@
         decls.push({
           name, declaredAs: declared, shortName: declared.split('.').pop(), kind,
           protected: /^(?:@\[[^\]]*\]\s*)*(?:\w+\s+)*protected\s/.test(t),
+          private: /^(?:@\[[^\]]*\]\s*)*(?:\w+\s+)*private\s/.test(t),
+          parents: parents.length ? parents.map(p => p.name) : standsFor(kind, after),
+          since: mutual ? mutual.since : i + 1,
           typeSignature: leanStyle(kind, name, body, (n) => known.get(n) || null), signature: body,
           value: propValue(kind, body, after),
-          docstring: doc, module, filePath, lineNumber: i + 1, source: 'project'
+          docstring: withParents(doc, parents), module, filePath, lineNumber: i + 1, source: 'project'
         });
         if (kind !== 'alias') [name, declared, declared.split('.').pop()].forEach(n => { if (!known.has(n) || n === declared) known.set(n, body); });
         // A structure's fields are declarations too: `Rectangle.x₀ (self : Rectangle) : ℝ`.
         if ((kind === 'structure' || kind === 'class') && sigEnd !== -1 && /^\s*where\b/.test(rest.slice(sigEnd))) {
           const whereLine = i + (rest.slice(0, sigEnd + 1).match(/\n/g) || []).length;
           let fields = [];
-          try { fields = structureFields(lines, whereLine, header, name, vars, (n) => known.get(n) || null, i); } catch (err) { fields = []; }
+          try { fields = structureFields(lines, whereLine, header, name, vars, (n) => known.get(n) || null, i, parents); } catch (err) { fields = []; }
           for (const f of fields) {
             decls.push(Object.assign({ declaredAs: `${declared}.${f.field}`, shortName: f.field, kind: 'def', module, filePath, source: 'project' }, f.decl));
           }
@@ -858,11 +919,22 @@
 
     /**
      * Merge declarations read from fetched files. Ones scanned from the page keep priority
-     * (they can jump to the line); a short name keeps the first declaration it was given.
+     * (they can jump to the line); then the first one given keeps a name (the nearest file's).
      */
     addDeclarations(list) {
+      const put = (map, key, d) => {
+        const all = map.get(key);
+        const again = all ? all.findIndex(x => x.name === d.name && x.filePath === d.filePath) : -1;
+        if (!all) map.set(key, [d]); else if (again === -1) all.push(d); else all[again] = d;
+      };
       for (const d of list || []) {
-        const keys = [d.name, d.declaredAs, d.declaredAs && d.declaredAs.replace(/^_root_\./, '')];
+        this.read.add(d.filePath);
+        put(this.byName, d.name, d);
+        put(this.byLast, d.name.split('.').pop(), d);
+        for (let k = d.name.lastIndexOf('.'); k > 0 && !this.spaces.has(d.name.slice(0, k)); k = d.name.lastIndexOf('.', k - 1)) this.spaces.add(d.name.slice(0, k));
+        // By its full name; and, unless another has that name, as it is written in its
+        // `namespace` and by its last part.
+        const keys = new Set([d.name, d.declaredAs, d.declaredAs && d.declaredAs.replace(/^_root_\./, ''), d.shortName]);
         for (const k of keys) {
           if (!k) continue;
           const existing = this.declarations.get(k);
@@ -876,11 +948,93 @@
             }
             continue;
           }
+          const full = k === d.name;
+          if (existing && full && existing.filePath !== d.filePath && !this.viaShort.has(k)) continue;
+          if (existing && !full && (existing.filePath !== d.filePath || !this.viaShort.has(k) || k !== d.declaredAs)) continue;
           this.declarations.set(k, d);
-          this.viaShort.delete(k);
+          if (full) this.viaShort.delete(k); else this.viaShort.add(k);
         }
-        if (d.shortName && !this.declarations.has(d.shortName)) { this.declarations.set(d.shortName, d); this.viaShort.add(d.shortName); }
       }
+    }
+
+    /**
+     * Whether one can be meant at `here` ({ path, line }): not another file's `private` one, nor
+     * one further down. (Those of a `mutual` block know each other.)
+     */
+    reaches(d, here) {
+      return d.filePath === here.path ? !((d.since || d.lineNumber) > here.line) : !d.private;
+    }
+
+    /** The declaration of that full name, as seen from `here`. */
+    named(full, here) {
+      const all = (this.byName.get(full) || []).filter(d => this.reaches(d, here));
+      return all.find(d => d.filePath === here.path) || all[0] || null;
+    }
+
+    /** The declaration of exactly that full name. */
+    exactly(full) {
+      return this.byName.has(full) ? this.forPage(this.byName.get(full)[0]) : (!this.viaShort.has(full) && this.declarations.get(full)) || null;
+    }
+
+    /**
+     * What to show for one of those: in a pull request, the page's entry, which can jump to the
+     * line (with the `variable`s it takes, which only the whole file tells).
+     */
+    forPage(d) {
+      const own = d && d.declaredAs ? this.declarations.get(d.declaredAs) : null;
+      if (!own || !own.element || own.filePath !== d.filePath) return d;
+      // (Two namespaces of a file may each have one written that way.)
+      const twins = (this.byLast.get(d.name.split('.').pop()) || []).filter(x => x.filePath === d.filePath && x.declaredAs === d.declaredAs);
+      if (twins.length > 1 && own.lineNumber !== d.lineNumber) return d;
+      return d.signature ? Object.assign(own, { signature: d.signature, typeSignature: d.typeSignature, value: d.value }) : own;
+    }
+
+    /**
+     * The declaration Lean finds for a name written at `here`, where `scope` (the worker's
+     * `scopeAt`) holds: in the enclosing namespaces from the inside out, at the top, then in the
+     * opened ones. Null when it is none of the declarations known here (a library's, say).
+     */
+    inScope(name, scope, here) {
+      if (name.startsWith('_root_.')) return this.named(name.slice(7), here);
+      const at = (ns) => {
+        const d = this.named(ns ? `${ns}.${name}` : name, here);
+        return d && !(ns && d.protected && !name.includes('.')) ? d : null; // (`protected`: not by its last name)
+      };
+      const within = [...scope.filter(s => s.origin === 'namespace').map(s => s.ns), ''];
+      for (const ns of within) { const d = at(ns); if (d) return d; }
+      // An `open` names a namespace as any name is: from the enclosing ones, or one opened before
+      // (also by the same `open`: hence twice, as those are in the order they are written).
+      const opens = scope.filter(s => s.origin !== 'namespace').reverse();
+      const opened = [];
+      for (const o of [...opens, ...opens]) {
+        for (const outer of [...within, ...opened.map(x => x.ns)]) {
+          const ns = outer ? `${outer}.${o.ns}` : o.ns;
+          if (this.spaces.has(ns) && !opened.some(x => x.ns === ns && x.by === o)) opened.push({ ns, by: o });
+        }
+      }
+      const first = name.split('.')[0];
+      for (const { ns, by } of opened.reverse()) {
+        const d = (!by.only || by.only.includes(first)) && !(by.hiding && by.hiding.includes(first)) ? at(ns) : null;
+        if (d) return d;
+      }
+      return null;
+    }
+
+    /** What holds where a declaration is, as far as its name tells: the namespaces it is in. */
+    around(d) {
+      const parts = d.name.split('.').slice(0, -1);
+      return { scope: parts.map((_, k) => ({ ns: parts.slice(0, parts.length - k).join('.'), only: null, origin: 'namespace' })), here: { path: d.filePath, line: d.lineNumber } };
+    }
+
+    /** `field` of what a type extends or stands for: `SpherePacking.centers` for a `PeriodicSpherePacking`. */
+    inherited(type, field, here, depth = 0) {
+      for (const p of (depth < 8 && type && type.parents) || []) {
+        const at = this.around(type);
+        const parent = this.inScope(p, at.scope, at.here) || (this.byLast.get(p.split('.').pop()) || []).find(d => d.parents && d !== type);
+        const d = this.named(`${parent ? parent.name : p}.${field}`, here) || this.inherited(parent, field, here, depth + 1);
+        if (d) return d;
+      }
+      return null;
     }
 
     /** Deleted lines in classic (`.blob-code-deletion`, marker `-`) and newer (`code.deletion`) views. */

@@ -330,7 +330,7 @@
           docsLink.classList.add('verso-hidden');
         }
       } else if (data.source === 'pr_diff') {
-        sourceEl.textContent = `PR Local Definition (${data.filePath || 'diff'})`;
+        sourceEl.textContent = data.kind === 'namespace' ? 'Namespace of this project' : `PR Local Definition (${data.filePath || 'diff'})`;
         docsLink.classList.add('verso-hidden');
       } else if (data.source === 'builtin') {
         sourceEl.textContent = `Lean 4 Standard Library & Tactics`;
@@ -548,7 +548,7 @@
     /**
      * Show a lightweight loading indicator at the hovered token.
      */
-    showLoading(token, boundingRect, shade) {
+    showLoading(token, boundingRect, shade, what = 'Resolving definition via Loogle...') {
       this.clearHideTimer();
       this.setShade(shade);
       if (this.dock && this.isVisible() && !this.loadingCard) {
@@ -570,14 +570,18 @@
       kindEl.className = 'verso-kind-badge';
       sigEl.parentElement.classList.remove('verso-hidden');
       this.renderExtras(null);
-      sigEl.innerHTML = '<span class="verso-loading-spinner"></span> Resolving definition via Loogle...';
+      sigEl.innerHTML = `<span class="verso-loading-spinner"></span> ${what}`;
       docEl.innerHTML = '';
+      // (What the hover before said of its own definition.)
+      this.container.querySelector('#verso-module-bar').classList.add('verso-hidden');
+      this.container.querySelector('#verso-footer-source').textContent = '';
       prBanner.classList.add('verso-hidden');
       docsLink.classList.add('verso-hidden');
 
-      this.positionTooltip(boundingRect);
+      // (Shown first, so its height can be measured.)
       this.container.classList.remove('verso-hidden');
       this.container.classList.add('verso-visible');
+      this.positionTooltip(boundingRect);
       this.syncDock();
     }
 

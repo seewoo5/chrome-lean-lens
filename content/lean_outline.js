@@ -133,12 +133,13 @@
           if (frame && frame.kind === 'namespace') namespaces.pop();
           entry.depth = frames.length;
         }
-      } else if (/^(?:@\[[^\]]*\]\s*)?(?:noncomputable\s+|public\s+|private\s+)*section\b/.test(t)) {
+      } else if (/^(?:@\[[^\]]*\]\s*)?(?:noncomputable\s+|public\s+|private\s+|meta\s+)*section\b/.test(t)) {
         entry.kind = 'section';
         entry.name = (t.match(/section\s+(\S+)/) || [])[1] || '';
         frames.push({ kind: 'section', name: entry.name, line: lineNo });
       } else if (OTHER_CMDS.test(t) || IMPORT.test(t)) {
         entry.kind = IMPORT.test(t) ? 'import' : 'command';
+        if (/^mutual\b/.test(t)) frames.push({ kind: 'mutual', name: '', line: lineNo }); // (it has an `end` too)
       } else {
         continue; // not a command (a stray line)
       }
@@ -179,7 +180,7 @@
       if (e.line > line) break;
       if (e.kind === 'decl' && e.line <= line && line <= e.endLine) decl = e;
       if (e.line === line && e.kind !== 'decl') continue; // the command being hovered itself
-      if (e.kind === 'namespace' || e.kind === 'section') {
+      if (e.kind === 'namespace' || e.kind === 'section' || /^mutual\b/.test(e.text)) {
         frames.push({ kind: e.kind, name: e.name, line: e.line, text: e.text });
       } else if (e.kind === 'end') {
         frames.pop();

@@ -33,21 +33,21 @@ A temporary add-on stays until Firefox quits, and its settings may go with it: p
 
 | | Setup | What you get |
 |---|---|---|
-| **Estimated** | none | The extension reads the diff, the file and [Loogle](https://loogle.lean-lang.org/) and works out what Lean would show. |
+| **Estimated** | none | The extension reads the diff or file, the project's files it imports and [Loogle](https://loogle.lean-lang.org/), and works out what Lean would show. |
 | **Real Lean** | [the helper](#real-lean) | Lean itself runs on the pull request. Hovers are exactly Lean's, and tactics show their proof state. |
 
 With the helper switched on, a tooltip says which one you are looking at.
 
 ## What a hover shows
 
-- **Declarations** from Lean, Mathlib or the pull request itself: the signature as Lean prints it, the docstring, and a link to the docs or to the line in the PR.
+- **Declarations** from Lean, Mathlib or the project itself: the signature as Lean prints it, the docstring, and a link to the docs or to its line in the PR or the project.
 - **Local variables and hypotheses**: their type, written or inferred (from `intro`, `obtain`, `rw … at h` and the like).
 - **Terms**: hover a gap, a bracket or an operator to get the term there and its type.
 - **Tactics**: their documentation.
 - **Declaration keywords** (`theorem`, `lemma`, `def`, …): what is in force there, as `#where` prints it: the namespaces and sections, and the `open`, `variable`, `include`, `omit`, `universe` and `set_option` commands, each with its line. On a pull request, a declaration it adds also gets [placement hints](#outline-and-placement).
 - **With real Lean**: the goals after each tactic, and Lean's errors and `#check` output.
 
-Estimated hovers follow Lean's rules for scopes, `open`, dot notation and section variables. When a type can't be worked out, no tooltip appears; when several names fit, the tooltip lists them.
+Estimated hovers follow Lean's rules for scopes, `open`, dot notation and section variables. When a type can't be worked out, no tooltip appears; when several names fit, the tooltip lists them. A project's own declarations are found in up to 400 of its files, starting from the page's and what it imports, in whichever folder it keeps its sources.
 
 ### Stepping through a proof
 
@@ -220,7 +220,7 @@ node helper/lean-lens-helper.mjs run --repo owner/repo --sha <full commit hash> 
 In Chrome, right-click the toolbar icon → **Options**. In Firefox, open `about:addons` → Lean Lens → **Preferences**. Changes save as you make them.
 
 - **Hover delay** and **theme**
-- **Sources** for estimated hovers: the PR's own declarations, Loogle, built-in tactic docs
+- **Sources** for estimated hovers: the declarations of the PR or file and of the project's files it imports, Loogle, built-in tactic docs
 - **File outline**: the Outline button and its placement hints
 - **Real Lean**: the helper's address and token, with a **Test Connection** button, and whether to show the **Infoview** tab. The address and token are kept apart from the other settings, in storage of the extension's own that scripts in web pages cannot read or change. A browser that gives the extension no such storage that lasts keeps them until it closes, or only until it stops the extension's background (which browsers do after a short while without use); the options page says which, and they are pasted again after that.
 

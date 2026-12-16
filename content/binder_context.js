@@ -1346,7 +1346,10 @@
     if (end === -1 || contextText[end] !== ':') return null;
     const rest = contextText.slice(end + 1);
     const stop = rest.search(/\swhere\b|:=/);
-    return typeHead(stop === -1 ? rest : rest.slice(0, stop), null);
+    if (stop === -1) return null; // still in the statement: `… =\n  E8Lattice := by`
+    const head = typeHead(rest.slice(0, stop), null);
+    // (In the proof of an equation: the fields of something else.)
+    return /^(?:Eq|HEq|Ne|Not|Exists|L[ET]\.l[et]|G[ET]\.g[et]|Membership\.mem|HasS?Subset\.S?Subset)$/.test(head || '') ? null : head;
   }
 
   // --- Replaying `rw … at h`: a small term model ---

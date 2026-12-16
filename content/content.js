@@ -69,8 +69,7 @@
     if (!settings.enablePRScanner) return;
     if (rescanDebounceTimer) clearTimeout(rescanDebounceTimer);
     rescanDebounceTimer = setTimeout(() => {
-      window.LeanPRScanner.scanPage();
-      indexProjectFiles();
+      readPage();
       refreshOutline();
       refreshInfoview();
     }, 350);
@@ -78,30 +77,46 @@
 
   // Declarations read from the PR's files at its commit (and, outside Mathlib, the project
   // files they import): GitHub collapses large diffs, and Loogle only knows Mathlib.
-  let projectIndex = null; // promise while a request is running
+  let projectIndex = null; // while they are being read: a promise of the next part of them
+  let waitingHover = null; // the last hover that had to wait for one
   const indexedPaths = new Set();
   let indexedPage = null;
 
-  function indexProjectFiles() {
+  /**
+   * Read what this page and its project declare: a pull request's files, or a file page's file
+   * (on any branch), with what they import.
+   */
+  function readPage() {
     const ctx = window.VersoBinderContext;
-    if (!ctx || !window.LeanPRScanner) return;
-    // A pull request's files; or a file page's file (on any branch), with what it imports.
     const m = location.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/(\d+)/);
-    const blob = !m && ctx.blobPage ? ctx.blobPage() : null;
-    if (!m && !(blob && /\.lean$/.test(blob.path))) return;
+    const blob = !m && ctx && ctx.blobPage ? ctx.blobPage() : null;
+    const page = m ? `${m[1]}/${m[2]}#${m[3]}` : blob && /\.lean$/.test(blob.path) ? `${blob.owner}/${blob.repo}@${blob.rest}@${blob.sha || ''}` : null;
+    if (page && indexedPage !== page) {
+      // (GitHub moves between pages without loading anew: what was declared there is not meant here.)
+      window.LeanPRScanner.reset();
+      indexedPage = page;
+      indexedPaths.clear();
+      projectIndex = null;
+    }
+    window.LeanPRScanner.scanPage();
     // (A file page whose commit is still being asked of GitHub: read once it is known.)
-    if (blob && blob.pending) return;
-    const page = m ? `${m[1]}/${m[2]}#${m[3]}` : `${blob.owner}/${blob.repo}@${blob.rest}@${blob.sha || ''}`;
-    if (indexedPage !== page) { indexedPage = page; indexedPaths.clear(); }
+    if (!page || (blob && blob.pending)) return;
     const paths = (m ? window.LeanPRScanner.filePaths() : [blob.path]).filter(p => !indexedPaths.has(p));
     if (!paths.length) return;
     paths.forEach(p => indexedPaths.add(p));
     const rev = ctx.pageRevision();
     const where = m ? { owner: m[1], repo: m[2], pr: m[3] } : { owner: blob.owner, repo: blob.repo, ref: blob.ref };
-    const request = sendMessageP(Object.assign({ action: 'PROJECT_DECLARATIONS', sha: rev.head, paths }, where))
-      .then((res) => { if (res && res.declarations) window.LeanPRScanner.addDeclarations(res.declarations); })
-      .finally(() => { if (projectIndex === request) projectIndex = null; });
-    projectIndex = request;
+    // In parts, the nearest files first: their names are there while the others are being read.
+    const read = (more) => {
+      const part = sendMessageP(Object.assign({ action: 'PROJECT_DECLARATIONS', sha: rev.head, paths, more }, where)).then((res) => {
+        const here = indexedPage === page; // (not another page by now)
+        const next = here && res && res.more ? read(res.more) : null;
+        if (projectIndex === part) projectIndex = next;
+        if (here && res && res.declarations) window.LeanPRScanner.addDeclarations(res.declarations);
+      });
+      return part;
+    };
+    projectIndex = read();
   }
 
   let diffWatcher = null;
@@ -113,8 +128,7 @@
     refreshOutline();
     refreshInfoview();
     if (!settings.enablePRScanner) return;
-    window.LeanPRScanner.scanPage();
-    indexProjectFiles();
+    readPage();
     refreshOutline();
     refreshInfoview();
 
@@ -353,6 +367,20 @@
   Object.setPrototypeOf(NOTATION_ALIASES, null); // looked up by words from the source: no `constructor`, `toString`, … from Object
 
   /**
+   * Whether a name before `:=` is the end of a statement rather than a field: `… =\n  foo := by`,
+   * `∀ n, IH n := by`. `before` is its declaration up to it.
+   */
+  function endsStatement(before) {
+    if (!/:=|\bwhere\b/.test(before)) return true; // the declaration's own
+    const lines = before.split('\n');
+    const linePrefix = lines.pop();
+    if (/,\s*$/.test(linePrefix)) return (linePrefix.match(/\{/g) || []).length <= (linePrefix.match(/\}/g) || []).length;
+    if (linePrefix.trim()) return false;
+    const above = lines.reverse().find(l => l.trim()) || '';
+    return /[=<>≤≥≠≈≃≅↔∧∨→+\-*/•∈∉⊆⊂∣∘×:(]\s*$/.test(above.replace(/--.*$/, ''));
+  }
+
+  /**
    * Surrounding declaration text, the typed token for dot notation, and (for bare
    * identifiers that aren't locals) where the line lives so the worker can read the
    * file's `namespace`/`open`s.
@@ -381,6 +409,13 @@
       const lineSuffix = tokenInfo.lineSuffix || '';
       // Names on an `open … in` / `open scoped …` / `namespace` line are namespaces (possibly notation-only).
       if (/^\s*(?:open|namespace)\b/.test(linePrefix)) {
+        // (`open Complex (I re)`, `open Complex hiding I`: names in it.)
+        const listed = linePrefix.match(/^\s*open\b.*?([^\s()]+)\s*(?:\([^()]*|\s(?:hiding|renaming)\s.*)$/);
+        if (listed) {
+          out.queryToken = `${listed[1]}.${chain}`;
+          out.fileRef = ctx.fileRefFromDom(tokenInfo.textNode);
+          return out;
+        }
         const ns = tokenInfo.fullChain || chain;
         out.local = {
           name: chain, kind: 'namespace', source: 'local_var',
@@ -429,9 +464,11 @@
         return out;
       }
       // `field := …` / `toFun x := …` in a `where` / `{ }` block: a field of the structure being built.
+      const before = out.contextText.slice(0, out.contextText.lastIndexOf('\n') + 1) + linePrefix;
       if (!chain.includes('.') && /^(?:(?:\s+[\w'\u0370-\u03FF\u2080-\u2089]+)|(?:\s*\([^)]*\)))*\s*:=/.test(lineSuffix) &&
-          /(^\s*|[{,]\s*|\bwith\s+)$/.test(linePrefix)) {
-        const ns = ctx.structureBeingBuilt(out.contextText);
+          /(^\s*|[{,]\s*|\bwith\s+)$/.test(linePrefix) && !endsStatement(before)) {
+        const ns = ctx.structureBeingBuilt(before);
+        out.assigned = true;
         if (ns) {
           out.queryToken = `${ns}.${chain}`;
           out.structField = { ns, field: chain };
@@ -481,15 +518,18 @@
   }
 
   /** A namespace the PR's declarations live in, as a tooltip listing a few of them; or null. */
-  function projectNamespace(pr, name) {
-    const members = [];
+  function projectNamespace(pr, name, fullChain) {
+    // (`Local` in `Local.OggFormula`, where the project has `Conductor.Local.OggFormula`.)
+    const whole = fullChain && fullChain.startsWith(name + '.') ? pr.find(fullChain) : null;
+    const full = whole && whole.name.endsWith('.' + fullChain) ? whole.name.slice(0, whole.name.length - fullChain.length + name.length) : name;
+    const members = full === name ? [] : [whole.name];
     for (const d of pr.declarations.values()) {
-      if (d.name && d.name.startsWith(name + '.') && !members.includes(d.name)) members.push(d.name);
+      if (d.name && d.name.startsWith(full + '.') && !members.includes(d.name)) members.push(d.name);
       if (members.length >= 6) break;
     }
     if (!members.length) return null;
     return {
-      name, kind: 'namespace', source: 'pr_diff', typeSignature: `namespace ${name}`,
+      name: full, kind: 'namespace', source: 'pr_diff', typeSignature: `namespace ${full}`,
       docstring: `A namespace of this project. Some of its declarations:\n\n${members.map(m => `- \`${m}\``).join('\n')}`
     };
   }
@@ -744,11 +784,13 @@
 
   /** Show a hover for `tokenInfo`, with what Lean's run adds to it. */
   function present(tokenInfo, data) {
+    if (loadingTimer) { clearTimeout(loadingTimer); loadingTimer = null; }
     window.VersoTooltipView.show(data, tokenInfo.boundingRect, tokenInfo.shade, tokenInfo.extras || null);
   }
 
   /** Nothing is known about the token itself: the proof state alone, if Lean recorded one. */
   function presentNothing(tokenInfo) {
+    if (loadingTimer) { clearTimeout(loadingTimer); loadingTimer = null; }
     const extras = tokenInfo.extras;
     if (extras && (extras.goals || (extras.messages && extras.messages.length))) {
       window.VersoTooltipView.show(null, tokenInfo.boundingRect, tokenInfo.shade, extras);
@@ -925,7 +967,7 @@
     const card = { name: t.display || t.name, kind: t.kind, typeSignature: t.typeSignature, docstring: t.docstring, source: 'lean', lean: exact.lean };
     if (t.kind !== 'const') return card;
     // A declaration of this pull request or project: say which kind, and where it is.
-    const pr = settings.enablePRScanner && window.LeanPRScanner ? window.LeanPRScanner.declarations.get(t.name) : null;
+    const pr = settings.enablePRScanner && window.LeanPRScanner ? window.LeanPRScanner.exactly(t.name) : null;
     if (pr) {
       if (pr.kind) card.kind = pr.kind;
       if (pr.element) {
@@ -1042,6 +1084,103 @@
     };
   }
 
+  /** What to show for a name that the library may have too: `data` is Loogle's answer, `guess` the project's. */
+  function besideGuess(data, guess, name) {
+    if (!data) return guess;
+    if (guess.kind === 'namespace') {
+      return !data.ambiguous && data.kind !== 'namespace' && (data.name === name || data.name.endsWith('.' + name)) ? data : guess;
+    }
+    if (!data.ambiguous) return data;
+    const own = `- \`${guess.name}\` (this project: \`${guess.filePath}:${guess.lineNumber}\`)`;
+    return Object.assign({}, data, { docstring: /\n- /.test(data.docstring) ? data.docstring.replace(/\n- /, `\n${own}\n- `) : `${data.docstring}\n\n${own}` });
+  }
+
+  /**
+   * The declaration of the pull request or the project a hover is on, as Lean finds it: { decl,
+   * sure }, or null. `tokenInfo.place` is what holds at its line ({ scope, variables }), when the
+   * worker could tell; without it, a declaration goes by the last part of its name.
+   */
+  function projectDeclaration(tokenInfo, lookup) {
+    const pr = window.LeanPRScanner;
+    const ctx = window.VersoBinderContext;
+    const { token, subToken, place } = tokenInfo;
+    const { queryToken, receiver, contextText } = lookup;
+    const result = (d, sure = true) => (d ? { decl: pr.forPage(d), sure } : null);
+    // The typed name first (`SortedGT.sort_toFinset`), then the hovered word itself.
+    const byName = () => pr.find(queryToken) ||
+      (queryToken === token || !queryToken.includes('.') ? pr.find(token) || (subToken ? pr.find(subToken) : null) : null);
+    if (!place) return result(byName());
+
+    const { scope, variables } = place;
+    const here = { path: lookup.fileRef.path, line: lookup.fileRef.side === 'left' ? Infinity : lookup.fileRef.line };
+    const chain = tokenInfo.chainUpToCursor || token;
+    const parts = chain.split('.');
+    const field = queryToken.split('.').pop();
+    const atTop = /(?:^|[^\w.])_root_\.$/.test(tokenInfo.linePrefix || '');
+    const ofTerm = !atTop && /\.$/.test(tokenInfo.linePrefix || ''); // `(f x).foo`, `.foo`
+    const written = (name) => pr.inScope(name, scope, here);
+    if (!ofTerm && !lookup.assigned) {
+      const d = written(atTop ? `_root_.${chain}` : chain);
+      if (d) return result(d);
+    }
+    // (In a pull request: one the page shows, of a file that could not be read.)
+    const shown = pr.find(queryToken);
+    if (shown && shown.element && !pr.read.has(shown.filePath)) return result(shown);
+
+    // A field: of the type of what is before it, as far as the project tells.
+    const fieldOf = (type, name) => written(`${type}.${name}`) ||
+      pr.inherited(written(type) || (pr.byLast.get(type.split('.').pop()) || []).find(d => d.parents && d.parents.length), name, here);
+    const typeOf = (d) => {
+      const sig = d && !/^(?:structure|class|inductive)$/.test(d.kind) ? declSig(d) : '';
+      const head = sig ? ctx.typeHead(ctx.conclusionOf(sig), (v) => { const t = ctx.findBinderType(v, sig); return t ? ctx.typeHead(t, null) : null; }) : null;
+      const at = head && pr.around(d);
+      const type = head && pr.inScope(head, at.scope, at.here);
+      return type ? type.name : head;
+    };
+    const variable = (name) => ctx.findBinderType(name, contextText) || (variables.find(x => x.name === name) || {}).type || null;
+    const headOf = (t) => (t ? ctx.typeHead(ctx.conclusionOf(t), null) : null);
+    // (`h : G.IsPlanar` with `G : Graph α β` is a `Graph.IsPlanar`.)
+    const whole = (type) => {
+      const dot = type ? type.indexOf('.') : -1;
+      const head = dot > 0 ? headOf(variable(type.slice(0, dot))) : null;
+      return head ? head + type.slice(dot) : type;
+    };
+    const typeAfter = (names) => {
+      let type = whole(headOf((variables.find(x => x.name === names[0]) || {}).type));
+      let k = type ? 1 : names.length;
+      for (; !type && k > 0; k--) {
+        type = typeOf(written(names.slice(0, k).join('.')) || (k > 1 ? fieldOf(names.slice(0, k - 1).join('.'), names[k - 1]) : null));
+        if (type) break;
+      }
+      for (; type && k < names.length; k++) type = typeOf(fieldOf(type, names[k]));
+      return type;
+    };
+    let type = queryToken !== token && queryToken.includes('.') ? queryToken.slice(0, -field.length - 1) : null;
+    if (type) {
+      const d = fieldOf(whole(type), field) || pr.find(`${type}.${field}`);
+      if (d || !lookup.structField) return result(d); // (the structure may be another one, inside it)
+    }
+    const before = receiver ? [...receiver.const.split('.'), ...(receiver.path || [])] : !ofTerm ? parts.slice(0, -1) : [];
+    type = before.length && !lookup.assigned ? typeAfter(before) : null;
+    const constant = before.length ? written(before[0]) : null;
+    const typed = type ? fieldOf(type, field) || (constant ? fieldOf('Function', field) : null) : null;
+    if (typed) return result(typed);
+    // A name written out, but none of the project's.
+    if (!ofTerm && !lookup.assigned && !receiver && !/^[a-z_α-ω].*\./.test(chain) && !(constant && typeOf(constant)) && !(before.length && variable(before[0]))) return null;
+
+    // A field of something of a type not known here: the one of a type that is spoken of, or the
+    // nearest. Many types of the library have an `add` or a `symm`: there that is a guess.
+    const words = new Set((contextText + ' ' + variables.map(v => v.type || '').join(' ')).match(/[\p{L}_][\p{L}\p{N}_'.!?₀-₉]*/gu) || []);
+    const spoken = (name) => name.split('.').some((_, k, all) => {
+      const word = all.slice(k).join('.');
+      const d = words.has(word) ? written(word) : null;
+      return words.has(word) && (d ? d.name === name : !pr.byName.has(name));
+    });
+    const all = (pr.byLast.get(field) || []).filter(d => d.name.includes('.') && pr.reaches(d, here));
+    const common = Boolean(window.VersoBuiltins && window.VersoBuiltins.isCommonField(field));
+    return result(all.find(d => spoken(d.name.slice(0, -field.length - 1))) || all[0], !common);
+  }
+
   /**
    * Resolve and display hover definition.
    */
@@ -1083,7 +1222,7 @@
       ? { queryToken: tokenInfo.fullChain || tokenInfo.token, fileRef: null, contextText: '', local: null, receiver: null, namedArg: null, structField: null, skip: false, alt: null }
       : lookupContext(tokenInfo);
     if (lookup.skip) {
-      if (tokenInfo.extras) presentNothing(tokenInfo);
+      if (tokenInfo.extras || waitingHover === tokenInfo) presentNothing(tokenInfo);
       return;
     }
 
@@ -1102,25 +1241,42 @@
       return;
     }
 
-    // 1. Check if defined in current PR diff
+    // 1. Check if defined in the PR or the project
+    let guess = null; // one that only has the same last name
     if (settings.enablePRScanner && window.LeanPRScanner) {
-      // The typed name first (`SortedGT.sort_toFinset`), then the hovered word itself.
       const pr = window.LeanPRScanner;
-      const prDecl = pr.find(lookup.queryToken) ||
-        (lookup.queryToken === token || !lookup.queryToken.includes('.') ? pr.find(token) || (subToken ? pr.find(subToken) : null) : null);
-      if (prDecl) {
-        present(tokenInfo, prDecl);
+      const last = lookup.queryToken.split('.').pop();
+      const wait = (promise) => {
+        waitingHover = tokenInfo;
+        if (!loadingTimer) {
+          loadingTimer = setTimeout(() => {
+            if (lastHoveredToken === token) window.VersoTooltipView.showLoading(token, boundingRect, shade, "Reading the project's files...");
+          }, 180);
+        }
+        promise.then(() => { if (waitingHover === tokenInfo && lastHoveredToken === token) triggerHoverLookup(tokenInfo); });
+      };
+      // Which one a name means depends on the `namespace`s and `open`s around it.
+      if (pr.byLast.has(last) && lookup.fileRef && tokenInfo.place === undefined) {
+        wait(sendMessageP({ action: 'FILE_SCOPE', fileRef: lookup.fileRef }).then((res) => { tokenInfo.place = res && res.scope ? res : null; }));
         return;
       }
+      const found = projectDeclaration(tokenInfo, lookup);
+      if (found && found.sure) {
+        present(tokenInfo, found.decl);
+        return;
+      }
+      guess = found ? found.decl : null;
       // A namespace of the project (`IntegerRectangle` in `_root_.IntegerRectangle.IsTiling.normalized`).
-      const ns = /^[A-Z][\w'.]*$/.test(lookup.queryToken) && !projectIndex ? projectNamespace(pr, lookup.queryToken) : null;
-      if (ns) {
+      const ns = !guess && /^[A-Z][\w'.]*$/.test(lookup.queryToken) && !projectIndex ? projectNamespace(pr, lookup.queryToken, tokenInfo.fullChain) : null;
+      if (ns && !(window.VersoBuiltins && window.VersoBuiltins.isLibraryNamespace(ns.name))) {
         present(tokenInfo, ns);
         return;
       }
-      // The PR's files are still being read: try again once they are.
+      // (`Finset` is a type of the library, also in a project that says more about it.)
+      guess = guess || ns;
+      // The project's files are still being read: look again with each part of them.
       if (projectIndex) {
-        projectIndex.then(() => { if (lastHoveredToken === token) triggerHoverLookup(tokenInfo); });
+        wait(projectIndex);
         return;
       }
     }
@@ -1128,7 +1284,8 @@
     // 2. Check Built-ins (tactics, core types)
     if (settings.enableBuiltins && window.VersoBuiltins) {
       const builtin = window.VersoBuiltins.get(token) || (subToken ? window.VersoBuiltins.get(subToken) : null);
-      if (builtin) {
+      // (With a guess: not a tactic for a field, nor `local` for a namespace `Local`.)
+      if (builtin && (!guess || (guess.kind === 'namespace' && builtin.name === token))) {
         present(tokenInfo, builtin);
         return;
       }
@@ -1137,7 +1294,7 @@
     // Single-letter identifiers are local variables, not global Mathlib definitions.
     // Without a file reference (to look for `variable` declarations) there is nothing to show.
     if (lookup.queryToken.length <= 1 && !lookup.fileRef) {
-      if (tokenInfo.extras) presentNothing(tokenInfo);
+      if (tokenInfo.extras || waitingHover === tokenInfo) presentNothing(tokenInfo);
       return;
     }
 
@@ -1173,8 +1330,11 @@
           // Verify cursor hasn't moved away to another token while fetching
           if (lastHoveredToken !== token) return;
 
-          if (res && res.success && res.data) {
-            present(tokenInfo, res.data);
+          const data = res && res.success ? res.data : null;
+          if (guess) {
+            present(tokenInfo, besideGuess(data, guess, queryToken));
+          } else if (data) {
+            present(tokenInfo, data);
           } else {
             // Not found; quietly hide tooltip without flashing
             presentNothing(tokenInfo);
@@ -1201,8 +1361,9 @@
     const root = document.getElementById('verso-hover-root');
     if (root && root.contains(e.target)) {
       window.VersoTooltipView.clearHideTimer();
-      // Don't let a token crossed on the way here replace the tooltip being read.
-      if (hoverTimer) {
+      // Don't let a token crossed on the way here replace the tooltip being read. (A card that
+      // is still loading goes on to its answer.)
+      if (hoverTimer && !window.VersoTooltipView.loadingCard) {
         clearTimeout(hoverTimer);
         hoverTimer = null;
         lastHoveredToken = null;
@@ -1346,7 +1507,7 @@
     document.addEventListener('lean-lens:page-commit', () => {
       refreshOutline();
       refreshInfoview();
-      if (settings.enablePRScanner) indexProjectFiles();
+      if (settings.enablePRScanner) readPage();
     });
     // GitHub's code view moves between files (and branches) without any of those events.
     let shownPath = location.pathname;
@@ -1355,6 +1516,19 @@
       shownPath = location.pathname;
       handleNavigation();
     }).observe(document.body, { childList: true, subtree: true });
+  }
+
+  /**
+   * The text at an address of github.com made of `parts`, fetched as this page (with the user's
+   * session); null when a part would not stay one part of the address, or GitHub has nothing there.
+   */
+  function askGitHub(parts, accept) {
+    if (!parts.every((part) => typeof part === 'string' && part !== '' && part !== '.' && part !== '..')) return Promise.resolve(null);
+    const init = { credentials: 'same-origin' };
+    if (accept) init.headers = { Accept: accept };
+    return fetch(`/${parts.map(encodeURIComponent).join('/')}`, init)
+      .then((res) => (res.ok ? res.text() : null))
+      .catch(() => null);
   }
 
   /**
@@ -1372,35 +1546,32 @@
       return true;
     }
 
-    // A file of a repository at a commit, read with the user's GitHub session for the worker
-    // (whose own requests do not always carry it: private repositories). Only a file's raw
-    // text on github.com, from parts that each stay one part of the address.
+    // What the worker asks of GitHub with the user's session, which its own requests do not always
+    // carry (private repositories). Each is one address on github.com, from parts that each stay
+    // one part of it: a file's raw text at a commit, …
+    const commit = /^[0-9a-f]{40}$/.test(request.sha || '') ? request.sha : null;
     if (request.action === "READ_GITHUB_FILE") {
-      const part = (p) => typeof p === 'string' && p !== '' && p !== '.' && p !== '..';
-      const segments = typeof request.path === 'string' ? request.path.split('/') : [];
-      const ok = [request.owner, request.repo].every(part) && /^[0-9a-f]{40}$/.test(request.sha || '') &&
-        /\.lean$/.test(request.path || '') && segments.every(part);
-      if (!ok) { sendResponse({ text: null }); return false; }
-      const url = `/${[request.owner, request.repo].map(encodeURIComponent).join('/')}/raw/${request.sha}/${segments.map(encodeURIComponent).join('/')}`;
-      fetch(url, { credentials: 'same-origin' })
-        .then((res) => (res.ok ? res.text() : null))
-        .then((text) => sendResponse({ text: typeof text === 'string' && text.length < 8e6 ? text : null }), () => sendResponse({ text: null }));
+      const path = /\.lean$/.test(request.path || '') ? String(request.path).split('/') : [null];
+      askGitHub([request.owner, request.repo, 'raw', commit, ...path])
+        .then((text) => sendResponse({ text: text !== null && text.length < 8e6 ? text : null }));
       return true;
     }
-
-    // The commit a branch or tag is at, asked of GitHub with the user's session for the worker
-    // (GitHub's API, which it asks itself, answers about public repositories only).
+    // … the paths of the Lean files (and lakefiles) there, as its "Go to file" lists them, …
+    if (request.action === "GITHUB_FILE_LIST") {
+      askGitHub([request.owner, request.repo, 'tree-list', commit], 'application/json').then((text) => {
+        let paths = null;
+        try { paths = JSON.parse(text).paths.filter((path) => /\.lean$|(?:^|\/)lakefile\.toml$/.test(path)); } catch (err) { /* not told */ }
+        sendResponse({ paths });
+      });
+      return true;
+    }
+    // … and the commit a branch or tag is at.
     if (request.action === "GITHUB_REF_COMMIT") {
-      const part = (p) => typeof p === 'string' && p !== '' && p !== '.' && p !== '..';
-      const ref = typeof request.ref === 'string' ? request.ref.split('/') : [];
-      if (![request.owner, request.repo].every(part) || !ref.length || !ref.every(part)) { sendResponse({ sha: null }); return false; }
-      const url = `/${[request.owner, request.repo].map(encodeURIComponent).join('/')}/latest-commit/${ref.map(encodeURIComponent).join('/')}`;
-      fetch(url, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          const oid = data && data.oid;
-          sendResponse({ sha: typeof oid === 'string' && /^[0-9a-f]{40}$/.test(oid) ? oid : null });
-        }, () => sendResponse({ sha: null }));
+      askGitHub([request.owner, request.repo, 'latest-commit', ...String(request.ref || '').split('/')], 'application/json').then((text) => {
+        let oid = null;
+        try { oid = JSON.parse(text).oid; } catch (err) { /* not told */ }
+        sendResponse({ sha: typeof oid === 'string' && /^[0-9a-f]{40}$/.test(oid) ? oid : null });
+      });
       return true;
     }
 

@@ -640,7 +640,7 @@ function stripLeanComments(line, state) {
   return out;
 }
 
-/** Parse the body of an `open` command into [{ ns, only }] (scoped/renaming opens give no names). */
+/** Parse the body of an `open` command into [{ ns, only, hiding }] (scoped/renaming opens give no names). */
 function parseOpen(body) {
   const result = [];
   const re = /([^\s()]+)(?:\s*\(([^)]*)\))?/g;
@@ -649,6 +649,7 @@ function parseOpen(body) {
     const word = m[1];
     // `open scoped X`: only X's notations and instances, no names (kept for `notationScopeAt`).
     if (word === 'scoped') return parseOpen(body.slice(re.lastIndex)).map(o => Object.assign(o, { scoped: true }));
+    if (word === 'hiding' && result.length) result[result.length - 1].hiding = body.slice(re.lastIndex).trim().split(/\s+/);
     if (word === 'hiding' || word === 'renaming' || word === '→' || word === 'in') break;
     result.push({ ns: word, only: m[2] ? m[2].trim().split(/\s+/) : null });
   }
@@ -665,26 +666,27 @@ function prefixesOf(ns) {
 /**
  * Namespaces in scope at 1-based `line` of a Lean file, most specific first:
  * the declaration's own namespace, the current `namespace` chain, then `open`s
- * (innermost scope and latest `open` first). Each entry: { ns, only }.
+ * (innermost scope and latest `open` first). Each entry: { ns, only, origin }, and the names
+ * `hiding` leaves out.
  */
 function scopeAt(text, line, withScoped = false) {
   const { frames, declNs, declOpenIn } = walkScope(text, line);
   const ordered = [];
   const seen = new Set();
-  const add = (ns, only = null, origin = 'open', scoped = false) => {
+  const add = (ns, only = null, origin = 'open', scoped = false, hiding = null) => {
     if (scoped && !withScoped) return;
-    const key = ns + '|' + (only ? only.join(',') : '');
+    const key = [ns, only ? only.join(',') : '', hiding ? hiding.join(',') : ''].join('|');
     if (seen.has(key)) return;
     seen.add(key);
-    ordered.push({ ns, only, origin });
+    ordered.push(hiding ? { ns, only, origin, hiding } : { ns, only, origin });
   };
   if (declNs) prefixesOf(declNs).forEach(ns => add(ns, null, 'namespace'));
   const cur = frames.filter(f => f.kind === 'namespace').map(f => f.name).join('.');
   if (cur) prefixesOf(cur).forEach(ns => add(ns, null, 'namespace'));
   // Later `open` commands first; names within one command keep source order.
-  declOpenIn.forEach(o => add(o.ns, o.only, 'open', o.scoped));
+  declOpenIn.forEach(o => add(o.ns, o.only, 'open', o.scoped, o.hiding));
   for (let f = frames.length - 1; f >= 0; f--) {
-    frames[f].opens.slice().reverse().forEach(group => group.forEach(o => add(o.ns, o.only, 'open', o.scoped)));
+    frames[f].opens.slice().reverse().forEach(group => group.forEach(o => add(o.ns, o.only, 'open', o.scoped, o.hiding)));
   }
   return ordered;
 }
@@ -823,6 +825,7 @@ function walkScopeUncached(text, line) {
   let declOpenIn = [];
   let declNs = null;
   let openVariable = null; // `variable` command whose indented continuation lines we're reading
+  let openLines = null; // and an `open` command's: { opens, text }
 
   const upto = Math.min(line, lines.length);
   for (let i = 0; i < upto; i++) {
@@ -831,6 +834,12 @@ function walkScopeUncached(text, line) {
     if (openVariable && t && /^\s/.test(raw)) { openVariable.text += '\n' + raw; continue; }
     openVariable = null;
     if (!t) continue;
+    if (openLines && /^\s/.test(raw)) {
+      // (Read again as one line: it may end in `in`.)
+      openLines.opens.pop();
+      t = `${openLines.text} ${t}`;
+    }
+    openLines = null;
     if (/^variable\b/.test(t)) {
       openVariable = { text: t, line: i + 1 };
       frames[frames.length - 1].variables.push(openVariable);
@@ -839,18 +848,19 @@ function walkScopeUncached(text, line) {
     let m;
     const openIn = t.match(/^open\s+(.*?)\s+in\b\s*(.*)$/);
     if (openIn) {
-      pendingOpenIn = parseOpen(openIn[1]);
+      pendingOpenIn = [...parseOpen(openIn[1]), ...pendingOpenIn]; // (`open A in`, `open scoped B in`, …: the latest first)
       t = openIn[2].trim();
       if (!t) continue;
     }
     if ((m = t.match(/^namespace\s+(\S+)/))) {
       frames.push({ kind: 'namespace', name: m[1], opens: [], variables: [] });
-    } else if (/^(?:@\[[^\]]*\]\s*)?(?:(?:noncomputable|public|private)\s+)*section\b/.test(t)) {
+    } else if (/^(?:mutual\b|(?:@\[[^\]]*\]\s*)?(?:(?:noncomputable|public|private|meta)\s+)*section\b)/.test(t)) {
       frames.push({ kind: 'section', name: '', opens: [], variables: [] });
     } else if (/^end\b/.test(t)) {
       if (frames.length > 1) frames.pop();
     } else if ((m = t.match(/^open\s+(.*)$/))) {
-      frames[frames.length - 1].opens.push(parseOpen(m[1]));
+      openLines = { opens: frames[frames.length - 1].opens, text: t };
+      openLines.opens.push(parseOpen(m[1]));
     } else if ((m = t.match(SCOPE_DECL))) {
       const cur = frames.filter(f => f.kind === 'namespace').map(f => f.name).join('.');
       let name = m[2] || '';
@@ -905,6 +915,7 @@ async function lookupFileVariable(token, fileRef) {
 }
 
 const fileTextCache = new Map(); // key → Promise<string|null>
+const readByPage = new Set(); // `owner/repo` of the repositories only the user's GitHub page could read
 const prRevisionCache = new Map(); // owner/repo#pr → Promise<{head, base}|null>
 const refCommitCache = new Map(); // owner/repo@ref → { value: Promise<sha|null>, until }
 
@@ -985,15 +996,19 @@ async function getFileText(fileRef) {
   const repoPath = githubPath(fileRef.owner, fileRef.repo);
   const filePath = githubPath(sha, ...String(fileRef.path).split('/'));
   if (!repoPath || !filePath) return null;
-  const key = `${fileRef.owner}/${fileRef.repo}@${sha}:${fileRef.path}`;
+  const repository = `${fileRef.owner}/${fileRef.repo}`;
+  const key = `${repository}@${sha}:${fileRef.path}`;
   if (!fileTextCache.has(key)) {
-    if (fileTextCache.size > 300) fileTextCache.delete(fileTextCache.keys().next().value);
-    const value = fetchText(`https://raw.githubusercontent.com/${repoPath}/${filePath}`)
+    if (fileTextCache.size > 600) fileTextCache.delete(fileTextCache.keys().next().value);
+    const directly = () => fetchText(`https://raw.githubusercontent.com/${repoPath}/${filePath}`)
       // Private repositories: github.com's raw endpoint with the user's GitHub session.
-      .then(t => t !== null ? t : fetchText(`https://github.com/${repoPath}/raw/${filePath}`, 8000, { credentials: 'include' }))
-      // That session does not always reach this worker's requests: then a GitHub page of the
-      // user's reads the file, as GitHub's own "Raw" link would.
-      .then(t => t !== null ? t : readThroughPage(fileRef.owner, fileRef.repo, sha, fileRef.path))
+      .then(t => t !== null ? t : fetchText(`https://github.com/${repoPath}/raw/${filePath}`, 8000, { credentials: 'include' }));
+    // That session does not always reach this worker's requests: then a GitHub page of the
+    // user's reads the file, as GitHub's own "Raw" link would; and the next ones at once.
+    const throughPage = () => readThroughPage(fileRef.owner, fileRef.repo, sha, fileRef.path)
+      .then((t) => { if (t !== null) readByPage.add(repository); return t; });
+    const ways = readByPage.has(repository) ? [throughPage, directly] : [directly, throughPage];
+    const value = ways[0]().then(t => t !== null ? t : ways[1]())
       .then((t) => {
         // Not read (a file that is not there, or no GitHub page to ask yet): asked again in a while.
         if (t === null) setTimeout(() => { if (fileTextCache.get(key) === value) fileTextCache.delete(key); }, 30000);
@@ -1036,21 +1051,108 @@ function askGitHubPage(message) {
 /** Modules a Lean file imports (`import A.B`, `public import A.B`, `import all A`). */
 function importsOf(text) {
   const out = [];
-  const re = /^\s*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([\w.'«»]+)/gm;
+  const re = /^\s*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?((?:«[^»\n]*»|[\p{L}\p{N}_.'!?])+)/gmu;
   let m;
   while ((m = re.exec(text)) !== null) out.push(m[1]);
   return out;
 }
 
-/**
- * Declarations in a PR's Lean files, read from the files at the PR's commit rather than the
- * page (GitHub collapses large diffs). Outside Mathlib, also the project files they import,
- * following imports within the repository (Loogle only knows Mathlib).
- */
 // Packages a project imports that aren't in its repository (their files aren't fetched).
 const EXTERNAL_ROOTS = new Set(['Mathlib', 'Batteries', 'Std', 'Lean', 'Init', 'Lake', 'Aesop', 'Qq', 'ProofWidgets',
   'Plausible', 'LeanSearchClient', 'ImportGraph', 'Verso', 'VersoManual', 'VersoBlog', 'VersoBlueprint', 'SubVerso',
   'MD4Lean', 'Cli', 'Duper', 'Auto', 'LeanCopilot', 'Canonical', 'Hammer', 'Archive', 'Counterexamples']);
+
+const leanFilesCache = new Map(); // `owner/repo@sha` → Promise<{all, byName, projects}|null>
+
+/**
+ * A repository's Lean files at a commit: `all` their paths, `byName` those of each file name
+ * (`Basic.lean`), and `projects`, the folders with a lakefile (`''`, `docs/`). Null when GitHub
+ * does not say. This is the list its "Go to file" reads: asked directly; of the user's GitHub
+ * page, for a private repository; and last of the API, which answers few requests an hour.
+ */
+function leanFiles({ owner, repo, sha }) {
+  const at = githubPath(owner, repo);
+  if (!at || !/^[0-9a-f]{40}$/.test(String(sha))) return Promise.resolve(null);
+  const key = `${owner}/${repo}@${sha}`;
+  if (!leanFilesCache.has(key)) {
+    const listIn = (text, paths) => {
+      try {
+        const list = paths(JSON.parse(text));
+        return Array.isArray(list) ? list : null;
+      } catch (err) {
+        return null;
+      }
+    };
+    const value = fetchText(`https://github.com/${at}/tree-list/${sha}`, 8000, { credentials: 'include', headers: { Accept: 'application/json' } })
+      .then((t) => listIn(t, (j) => j.paths))
+      .then((list) => list || askGitHubPage({ action: 'GITHUB_FILE_LIST', owner, repo, sha }).then((res) => (res && Array.isArray(res.paths) ? res.paths : null)))
+      .then((list) => list || fetchText(`https://api.github.com/repos/${at}/git/trees/${sha}?recursive=1`, 8000).then((t) => listIn(t, (j) => j.tree.map((entry) => entry.path))))
+      .then((list) => {
+        if (!list) {
+          setTimeout(() => { if (leanFilesCache.get(key) === value) leanFilesCache.delete(key); }, 30000); // asked again in a while
+          return null;
+        }
+        const files = { all: new Set(), byName: new Map(), projects: [] };
+        for (const path of list) {
+          if (typeof path !== 'string') continue;
+          const name = path.slice(path.lastIndexOf('/') + 1);
+          if (/^lakefile\.(?:lean|toml)$/.test(name)) files.projects.push(path.slice(0, path.length - name.length));
+          if (!name.endsWith('.lean')) continue;
+          files.all.add(path);
+          if (!files.byName.has(name)) files.byName.set(name, []);
+          files.byName.get(name).push(path);
+        }
+        return files;
+      });
+    if (leanFilesCache.size > 8) leanFilesCache.delete(leanFilesCache.keys().next().value);
+    leanFilesCache.set(key, value);
+  }
+  return leanFilesCache.get(key);
+}
+
+/** A module's file below the folder its library is in: `Conductor.Basic` → `Conductor/Basic.lean`. */
+function modulePath(mod) {
+  return (mod.match(/«[^»]*»|[^.«»]+/g) || []).map((part) => part.replace(/[«»]/g, '')).join('/') + '.lean';
+}
+
+/**
+ * The repository's file for module `mod`, which its file `from` imports; or null (a module of
+ * another package). A library need not be at the top of the repository: with `srcDir = "Lean"`,
+ * or a Lake project in a folder of its own, `Conductor.Basic` is `Lean/Conductor/Basic.lean`.
+ * So it is looked for among the repository's `files` (see `leanFiles`), as the one whose path
+ * ends that way. With no list, its library is taken to be in the folder `from`'s is in, or at
+ * the top.
+ */
+function moduleFile(mod, from, files) {
+  const tail = modulePath(mod);
+  const library = tail.split('/')[0].replace(/\.lean$/, '');
+  const folders = from.split('/').slice(0, -1);
+  if (!files) {
+    const at = folders.indexOf(library);
+    if (at === -1 && EXTERNAL_ROOTS.has(library)) return null;
+    return [...folders.slice(0, Math.max(at, 0)), tail].join('/');
+  }
+  // The folders it could be in. A folder with its root file beside it (`PFR/` and `PFR.lean`)
+  // holds that library's modules, and no other library starts inside it: what is at
+  // `PFR/Mathlib/Data/Set.lean` is not Mathlib's file. (Nor is one, where a library has no root
+  // file, when the repository does not have the rest of that package.)
+  const places = (files.byName.get(tail.slice(tail.lastIndexOf('/') + 1)) || [])
+    .filter((file) => file === tail || file.endsWith('/' + tail))
+    .map((file) => file.slice(0, file.length - tail.length))
+    .filter((dir) => !dir.split('/').slice(0, -1).some((_, k, parts) => files.all.has(`${parts.slice(0, k + 1).join('/')}.lean`)))
+    .filter((dir) => !EXTERNAL_ROOTS.has(library) || files.all.has(`${dir}${library}.lean`));
+  if (!places.length) return null;
+  // The outermost one around `from` in its own Lake project; else the nearest to it.
+  const project = files.projects.filter((dir) => from.startsWith(dir)).reduce((a, b) => (b.length > a.length ? b : a), '');
+  const around = places.filter((dir) => dir.length >= project.length && from.startsWith(dir));
+  if (around.length) return around.reduce((a, b) => (b.length < a.length ? b : a)) + tail;
+  const shared = (dir) => {
+    const parts = dir.split('/').slice(0, -1);
+    const differs = parts.findIndex((part, k) => part !== folders[k]);
+    return differs === -1 ? parts.length : differs;
+  };
+  return places.sort((a, b) => shared(b) - shared(a) || a.length - b.length)[0] + tail;
+}
 
 // The declarations last read from a PR's files (per revision), for receivers of the
 // project's own types (`(T i).y₀` with `variable {T : ι → Rectangle}`: `Rectangle.y₀`).
@@ -1063,49 +1165,118 @@ function projectDeclaration(name, fileRef) {
   return list.find(d => d.name === name) || list.find(d => d.name.endsWith('.' + name)) || null;
 }
 
-async function projectDeclarations({ owner, repo, pr, ref, sha, paths }) {
+/**
+ * Whether a namespace is the project's own: what is in it is declared in its files, and all of
+ * them have been read. No name of the library is to be looked for there.
+ */
+function ownNamespace(ns, fileRef) {
+  const list = fileRef && projectIndexCache.get(`${fileRef.owner}/${fileRef.repo}@${fileRef.sha}`);
+  if (!list || !list.complete || (self.VersoBuiltins && self.VersoBuiltins.isLibraryNamespace(ns))) return false;
+  return list.some(d => d.name.startsWith(ns + '.') || d.name.includes(`.${ns}.`));
+}
+
+/**
+ * Declarations in a PR's Lean files (or a file page's file), read from the files at the commit
+ * shown rather than the page (GitHub collapses large diffs). Outside Mathlib, also those of the
+ * project files they import, following imports within the repository (Loogle only knows Mathlib).
+ * In parts: those files first, then what they import, and so on.
+ */
+async function* projectParts({ owner, repo, pr, ref, sha, paths }) {
   const scanner = self.LeanPRScanner;
-  if (!scanner || !paths || !paths.length) return [];
+  if (!scanner || !paths || !paths.length) return;
   if (!sha) sha = await commitOf({ owner, repo, pr, ref, side: 'right' });
-  if (!sha) return [];
+  if (!sha) return;
   const isMathlib = /^leanprover-community\/mathlib4?$/i.test(`${owner}/${repo}`);
-  const roots = new Set(paths.map(p => p.split('/')[0].replace(/\.lean$/, '')));
   // (A file page's file, on a branch, is changed by nothing.)
   const changed = new Set(ref ? [] : paths);
   const queue = paths.filter(p => p.endsWith('.lean'));
-  const seen = new Set();
-  const decls = [];
-  const limit = isMathlib ? queue.length : 120;
-  while (queue.length && seen.size < limit) {
-    const batch = [];
-    while (queue.length && batch.length < 8 && seen.size + batch.length < limit) {
-      const p = queue.shift();
-      if (!seen.has(p) && !batch.includes(p)) batch.push(p);
-    }
-    batch.forEach(p => seen.add(p));
-    const texts = await Promise.all(batch.map(p => getFileText({ owner, repo, sha, path: p })));
-    batch.forEach((p, k) => {
-      const text = texts[k];
-      if (!text) return;
-      for (const d of scanner.scanSource(text, p)) {
-        decls.push(Object.assign(d, { inPR: changed.has(p), repo: `${owner}/${repo}`, sha }));
-      }
-      if (isMathlib) return;
+  const listed = isMathlib ? null : leanFiles({ owner, repo, sha });
+  // Each file is asked for as soon as one that imports it is read, and given in the order of the
+  // imports: of two declarations with one short name, the nearer is the one meant.
+  const limit = isMathlib ? queue.length : 400;
+  const inTurn = limiter(24);
+  const reads = new Map(); // file → its text and what it imports: [module, file]
+  const read = (p) => {
+    if (reads.has(p) || reads.size >= limit) return;
+    reads.set(p, inTurn(() => getFileText({ owner, repo, sha, path: p })).then(async (text) => {
+      if (!text || isMathlib) return { text, imports: [] };
       // The repository's own modules: also those outside the PR's folders (a blueprint chapter
       // `DifferentProofsBlueprint/…` imports `DifferentProofs.…`).
-      for (const mod of importsOf(text)) {
-        const root = mod.split('.')[0];
-        if (!roots.has(root) && EXTERNAL_ROOTS.has(root)) continue;
-        const fp = mod.replace(/\./g, '/') + '.lean';
-        if (!seen.has(fp) && !queue.includes(fp)) queue.push(fp);
-      }
-    });
-  }
+      const files = await listed;
+      const imports = importsOf(text).map(mod => [mod, moduleFile(mod, p, files)]).filter(([, file]) => file);
+      imports.forEach(([, file]) => read(file));
+      return { text, imports };
+    }));
+  };
+  queue.forEach(read);
+  const decls = [];
   const key = `${owner}/${repo}@${sha}`;
   projectIndexCache.delete(key);
   projectIndexCache.set(key, decls);
   if (projectIndexCache.size > 4) projectIndexCache.delete(projectIndexCache.keys().next().value);
-  return decls;
+  const moduleOf = new Map(); // file → the name it is imported by
+  const given = new Set();
+  let complete = !isMathlib;
+  while (queue.length) {
+    const batch = [];
+    while (queue.length && batch.length < 16) {
+      const p = queue.shift();
+      if (reads.has(p) && !given.has(p)) { given.add(p); batch.push(p); }
+    }
+    if (!batch.length) break;
+    const part = [];
+    (await Promise.all(batch.map(p => reads.get(p)))).forEach(({ text, imports }, k) => {
+      if (!text) { complete = false; return; }
+      const p = batch[k];
+      let root = '';
+      for (const [mod, file] of imports) {
+        if (!moduleOf.has(file)) moduleOf.set(file, mod);
+        queue.push(file);
+        const dir = file.slice(0, file.length - modulePath(mod).length);
+        if (dir.length > root.length && p.startsWith(dir)) root = dir;
+      }
+      const module = moduleOf.get(p) || p.slice(root.length).replace(/\.lean$/, '').replace(/\//g, '.');
+      for (const d of scanner.scanSource(text, p, module)) {
+        part.push(Object.assign(d, { inPR: changed.has(p), repo: `${owner}/${repo}`, sha }));
+      }
+    });
+    part.forEach(d => decls.push(d));
+    if (!queue.some(p => reads.has(p) && !given.has(p))) decls.complete = complete && reads.size < limit;
+    yield part;
+  }
+}
+
+/** Runs the tasks it is given, `most` of them at a time. */
+function limiter(most) {
+  let running = 0;
+  const waiting = [];
+  const next = () => {
+    if (running >= most || !waiting.length) return;
+    running++;
+    const { task, done } = waiting.shift();
+    const settle = (value) => { running--; done(value); next(); };
+    task().then(settle, () => settle(null));
+  };
+  return (task) => new Promise((done) => { waiting.push({ task, done }); next(); });
+}
+
+const projectReads = new Map(); // id → the parts still to come of a project being read
+let projectReadCount = 0;
+
+/**
+ * The declarations of the first part of a project (see `projectParts`); or, with the `more` of
+ * the part before in the same request, of the next one. The last part comes without a `more`.
+ */
+async function projectDeclarations(request) {
+  const id = projectReads.has(request.more) ? request.more : `${Date.now()}.${++projectReadCount}`;
+  // (An id that is not known, as after this worker was stopped: read again, from the start.)
+  const parts = projectReads.get(id) || projectParts(request);
+  projectReads.delete(id);
+  const { value, done } = await parts.next();
+  if (done) return { declarations: [] };
+  projectReads.set(id, parts);
+  if (projectReads.size > 8) projectReads.delete(projectReads.keys().next().value); // of a closed tab
+  return { declarations: value, more: id };
 }
 
 /** Does `name` exist? Returns the Loogle hit for it, or null. */
@@ -1144,8 +1315,9 @@ async function exportedClassField(token) {
 async function resolveInScope(token, scope, contextText) {
   const candidates = [];
   const origin = new Map();
-  for (const { ns, only, origin: o } of scope) {
+  for (const { ns, only, hiding, origin: o } of scope) {
     if (only && !only.includes(token)) continue;
+    if (hiding && hiding.includes(token.split('.')[0])) continue;
     const name = `${ns}.${token}`;
     if (!origin.has(name)) origin.set(name, o);
     candidates.push(name);
@@ -1199,7 +1371,7 @@ async function lookupInFileScope(token, fileRef, contextText, allowDotted = fals
   const text = await getFileText(fileRef);
   if (!text) return null;
   // An empty scope still checks the root name (`mul_zero` in a file with no `open`).
-  return resolveInScope(token, scopeAt(text, fileRef.line), contextText);
+  return resolveInScope(token, scopeAt(text, fileRef.line).filter(s => !ownNamespace(s.ns, fileRef)), contextText);
 }
 
 /**
@@ -1982,7 +2154,13 @@ const MESSAGE_HANDLERS = {
     const result = await handleLookupWithAlt(request);
     return { success: Boolean(result), data: result };
   },
-  PROJECT_DECLARATIONS: async (request) => ({ declarations: await projectDeclarations(request) }),
+  PROJECT_DECLARATIONS: (request) => projectDeclarations(request),
+  // What holds at a line of a file: the namespaces around it, the opened ones, the `variable`s.
+  FILE_SCOPE: async ({ fileRef }) => {
+    const text = fileRef && fileRef.line ? await getFileText(fileRef) : null;
+    if (!text) return null;
+    return { scope: scopeAt(text, fileRef.line), variables: self.LeanPRScanner ? self.LeanPRScanner.variablesAt(text, fileRef.line) : [] };
+  },
   // Statement of a rewrite rule's constant, for replaying `rw … at h` in the page.
   CONSTANT_SIGNATURE: async (request) => {
     const hit = await loogleExact(await qualifyConstant(request.name, request.fileRef));

@@ -18,7 +18,7 @@
     "fun", "at", "only", "using", "generalizing", "says", "calc", "public", "section", "namespace",
     "end", "omit", "include", "deriving", "extends", "Type", "Sort", "Prop", "Π", "Σ", "λ",
     "alias", "attribute", "set_option", "local", "unif_hint", "initialize", "mutual", "termination_by", "decreasing_by",
-    "nonrec", "unsafe", "macro_rules", "deriving", "to"
+    "nonrec", "unsafe", "macro_rules", "deriving", "to", "hiding", "renaming"
   ]);
 
   // Notations written with characters an identifier can't contain, looked up as one token

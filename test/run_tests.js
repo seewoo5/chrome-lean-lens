@@ -442,6 +442,16 @@ assert.deepStrictEqual(ns(19), ["MultilinearMap.Nested", "MultilinearMap", "Fin"
 assert.deepStrictEqual(ns(21), ["Fin", "Function", "Finset", "Set"]);
 assert(!ns(14).includes("Nope") && !ns(14).includes("Commented") && !ns(14).includes("Lean") && !ns(14).includes("BigOperators"),
   "Comments, closed sections and `open scoped` must not contribute names");
+{
+  // An `open` may go on on the next lines, and end in `in`; several may stand before a declaration.
+  const text = ["open Real", "  Nat Finset", "", "open Set", "  Filter in", "theorem a : True := trivial", "open Complex in", "open scoped Topology in", "open Function in", "theorem b : True := trivial"].join("\n");
+  const opened = (line) => [...scopeAt(text, line)].map(o => o.ns);
+  assert.deepStrictEqual(opened(6), ["Set", "Filter", "Real", "Nat", "Finset"]);
+  assert.deepStrictEqual(opened(10), ["Function", "Complex", "Real", "Nat", "Finset"], "for that declaration only, the latest first");
+  assert.deepStrictEqual(opened(3), ["Real", "Nat", "Finset"]);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(scopeAt("open Real UpperHalfPlane hiding I re\nopen Nat", 2))), [{ ns: "Nat", only: null, origin: "open" },
+    { ns: "Real", only: null, origin: "open" }, { ns: "UpperHalfPlane", only: null, origin: "open", hiding: ["I", "re"] }]);
+}
 console.log("   ✓ File scope verified: namespaces, sections, opens, `open … in`, and declaration namespaces.\n");
 
 // 8. Local variable tooltips and `variable` declarations (mathlib4#45909)
@@ -640,6 +650,8 @@ assert.strictEqual(bc.typeHead("Differentiable 𝕜 fun x => Complex.exp (f x)",
 assert.strictEqual(bc.typeHead("((cantorNF b o).map Prod.fst).SortedGT", null), "SortedGT", "`(term).Field` gives a partial namespace");
 assert.strictEqual(bc.codomainOf("Rˣ →* R ≃o R"), "R ≃o R");
 assert.strictEqual(bc.structureBeingBuilt("def map (f : X) (p : Y) : SubMulAction R M where\n  carrier := f '' s"), "SubMulAction");
+assert.strictEqual(bc.structureBeingBuilt("theorem map (f : X) : SubMulAction R\n    "), null, "its statement is not over");
+assert.strictEqual(bc.structureBeingBuilt("theorem map (f : X) : f = g := by\n  refine foo { "), null, "an equation has no fields to give");
 assert.strictEqual(bc.namedArgFunction("  have hb := le_mul_exp_of_forall_abs_lt (b := a) (c := M) ("), "le_mul_exp_of_forall_abs_lt");
 assert.strictEqual(bc.namedArgFunction("  have hb := norm_integral_le_of_norm_le_const (a := (0 : ℝ)) (b := T)\n      ("), "norm_integral_le_of_norm_le_const");
 
@@ -844,6 +856,45 @@ assert.strictEqual(prScanner.find("enormAt_X").source, "pr_diff", "declarations 
 assert.strictEqual(prScanner.find("hasSum_qPochhammerInf_self").name, "QTheory.hasSum_qPochhammerInf_self", "short names find fetched declarations");
 assert.strictEqual(prScanner.find("QTheory.hasSum_qPochhammerInf_self").lineNumber, 8);
 
+{
+  // What a structure extends is no part of its signature as Lean prints it: told below, and its fields are found through it.
+  const decls = JSON.parse(JSON.stringify(prScanner.scanSource([
+    "/-- Both. -/", "structure Both (d : ℕ) (R : Type*) extends Packing (d + 1), toPair : Pair R ℕ, Lone : Type where", "  last : ℕ",
+    "class Plain (α : Type*) extends Lone", "abbrev Three := Both 3 ℕ", "def three : Both 3 ℕ := by", "private theorem mine : True := trivial", "axiom bad : False"
+  ].join("\n"), "S.lean")));
+  const find = (name) => decls.find(d => d.name === name);
+  assert.strictEqual(find("Both").typeSignature, "Both.{u_1} (d : ℕ) (R : Type u_1) : Type");
+  assert.strictEqual(find("Both").docstring, "Both.\n\n*Extends `Packing (d + 1)`, `Pair R ℕ`, `Lone`.*");
+  assert.deepStrictEqual(decls.filter(d => /^Both\../.test(d.name)).map(d => [d.name, d.lineNumber]), [["Both.toPacking", 2], ["Both.toPair", 2], ["Both.toLone", 2], ["Both.last", 3]]);
+  assert(find("Both.toPair").typeSignature.endsWith("(self : Both d R) : Pair R ℕ"), find("Both.toPair").typeSignature);
+  assert.deepStrictEqual(["Both", "Plain", "Three", "three"].map(n => find(n).parents), [["Packing", "Pair", "Lone"], ["Lone"], ["Both"], []]);
+  assert.deepStrictEqual([find("mine").private, find("three").private, find("bad").kind], [true, false, "axiom"]);
+
+  // In a pull request, what its page shows is gone to by a click: that entry stays, for the declaration it is.
+  prScanner.reset();
+  const onPage = { name: "size", kind: "def", element: {}, source: "pr_diff", filePath: "A.lean", lineNumber: 5, signature: ": ℕ", typeSignature: "def size : ℕ" };
+  prScanner.declarations.set("size", onPage);
+  const file = (name, lineNumber, filePath = "A.lean") => ({ name, declaredAs: "size", shortName: "size", kind: "def", filePath, lineNumber, signature: `(n : ℕ) : ${name}`, typeSignature: `def ${name}`, source: "project" });
+  prScanner.addDeclarations([file("X.size", 5), file("Y.size", 2, "B.lean")]);
+  assert.strictEqual(prScanner.exactly("X.size"), onPage, "the page's entry");
+  assert.strictEqual(onPage.typeSignature, "def X.size", "with the signature that the whole file tells");
+  assert.strictEqual(prScanner.exactly("Y.size").filePath, "B.lean", "another file's has no line on the page");
+  const again = { ...onPage, signature: ": ℕ", typeSignature: "def size : ℕ" };
+  prScanner.declarations.set("size", again); // (read from the page again, as GitHub shows more of it)
+  assert.deepStrictEqual([prScanner.exactly("X.size"), again.typeSignature], [again, "def X.size"]);
+  prScanner.addDeclarations([file("Z.size", 9)]);
+  assert.strictEqual(prScanner.exactly("Z.size").lineNumber, 9, "nor has another of that file's");
+  assert.strictEqual(prScanner.exactly("X.size"), again);
+  assert.strictEqual(prScanner.exactly("W.size"), null, "a name Lean gives is that name, not one that ends like it");
+  // The nearest file's keeps a name; a declaration of just that name comes before one that only ends so.
+  prScanner.reset();
+  prScanner.addDeclarations([{ ...file("X.size", 1, "Near.lean"), declaredAs: "X.size" }, { ...file("X.size", 2, "Far.lean"), declaredAs: "X.size" }]);
+  assert.deepStrictEqual([prScanner.find("X.size").filePath, prScanner.find("size").name], ["Near.lean", "X.size"]);
+  prScanner.addDeclarations([file("size", 3, "Far.lean")]);
+  assert.strictEqual(prScanner.find("size").name, "size");
+  prScanner.reset();
+}
+
 // Tokens that aren't names: `∑'`, notation suffixes, simp options.
 assert.strictEqual(tok("  ∑' n : ℤ, f n", "'"), null);
 assert.strictEqual(tok("  enormAt φ q (a; g)_N ≠ ⊤", "_N"), null);
@@ -882,17 +933,396 @@ asyncChecks.push(Promise.all([
 ]).then(answers => assert.deepStrictEqual(answers, [null, null, null, null], 'a page cannot point the worker at other URLs')));
 const fetched = [];
 context.getFileText = async (ref) => { fetched.push(ref.path); return fakeFiles[ref.path] || null; };
-asyncChecks.push(context.projectDeclarations({ owner: "AxiomMath", repo: "RogersRamanujan", sha: "abc", paths: ["RogersRamanujan/A.lean"] }).then(ds => {
-  const plain = JSON.parse(JSON.stringify(ds));
-  assert.deepStrictEqual(plain.map(d => `${d.name}${d.inPR ? "*" : ""}`), ["a_thm*", "QTheory.b_thm", "c_def"]);
+/** The parts in which the worker gives a project's declarations, as a page asks for them. */
+const projectParts = async (request) => {
+  const parts = [];
+  let more;
+  do {
+    const res = JSON.parse(JSON.stringify(await context.projectDeclarations(Object.assign({ more }, request))));
+    parts.push(res.declarations);
+    more = res.more;
+  } while (more);
+  return parts;
+};
+const named = (d) => `${d.name}${d.inPR ? "*" : ""}`;
+asyncChecks.push((async () => {
+  const parts = await projectParts({ owner: "AxiomMath", repo: "RogersRamanujan", sha: "abc", paths: ["RogersRamanujan/A.lean"] });
+  assert.deepStrictEqual(parts.flat().map(named), ["a_thm*", "QTheory.b_thm", "c_def"]);
+  assert.deepStrictEqual(parts[0].map(named), ["a_thm*"], "the page's own file comes first, without waiting for what it imports");
   assert(!fetched.some(p => p.startsWith("Mathlib/")), "Mathlib imports are left to Loogle");
   // A file page's file (a branch's): nothing in it is "changed".
-  context.getFileText = async (ref) => fakeFiles[ref.path] || null;
-  return context.projectDeclarations({ owner: "AxiomMath", repo: "RogersRamanujan", ref: "feat/x", sha: "abc", paths: ["RogersRamanujan/C.lean"] });
-}).then(ds => {
-  context.getFileText = realGetFileText;
-  assert.deepStrictEqual(JSON.parse(JSON.stringify(ds)).map(d => `${d.name}${d.inPR ? "*" : ""}`), ["c_def"]);
-}));
+  assert.deepStrictEqual((await projectParts({ owner: "AxiomMath", repo: "RogersRamanujan", ref: "feat/x", sha: "abc", paths: ["RogersRamanujan/C.lean"] })).flat().map(named), ["c_def"]);
+  // What holds at a line of one, for a page to find which declaration a name means there.
+  fakeFiles["RogersRamanujan/D.lean"] = "namespace QTheory\nvariable {q : ℕ}\ntheorem d_thm : True := trivial";
+  const place = await new Promise((resolve) => workerListeners[0]({ action: "FILE_SCOPE", fileRef: { owner: "AxiomMath", repo: "RogersRamanujan", sha: "abc", path: "RogersRamanujan/D.lean", line: 3 } }, GITHUB_TAB, resolve));
+  assert.deepStrictEqual([[...place.scope].map(s => [s.ns, s.origin]), [...place.variables].map(v => [v.name, v.type])], [[["QTheory", "namespace"]], [["q", "ℕ"]]]);
+  // After the worker was stopped the id of a part says nothing: the project is read from the start.
+  const again = await context.projectDeclarations({ owner: "AxiomMath", repo: "RogersRamanujan", sha: "abc", paths: ["RogersRamanujan/A.lean"], more: "gone" });
+  assert.strictEqual(again.declarations[0].name, "a_thm");
+
+  // A project whose sources are in a folder (`srcDir = "Lean"`): its modules are found there, and
+  // are called what an import calls them. `Lean.…` is Lean's, whatever that folder is called.
+  const inFolder = {
+    "Lean/Conductor/Count.lean": "module\n\npublic import Conductor.Rows\nimport Lean.Elab.Command\nimport Mathlib.Tactic.Ring\nnamespace Conductor\ntheorem count (h : Input) : True := trivial\nend Conductor",
+    "Lean/Conductor/Rows.lean": "public import Conductor.Input\ntheorem rows : True := trivial",
+    "Lean/Conductor/Input.lean": "/-- An input. -/\ndef Conductor.Input : Prop := True",
+    "Lean/Conductor.lean": "import Conductor.Count", "Lean/Elab.lean": "", "lakefile.toml": ""
+  };
+  const sha = "d".repeat(40);
+  const asked = [];
+  const realFetchText = context.fetchText;
+  fetched.length = 0;
+  context.getFileText = async (ref) => { fetched.push(ref.path); return inFolder[ref.path] || null; };
+  context.fetchText = async (url) => { asked.push(url); return url.includes("/tree-list/") ? JSON.stringify({ paths: Object.keys(inFolder) }) : null; };
+  try {
+    const found = (await projectParts({ owner: "o", repo: "conductor", ref: "main", sha, paths: ["Lean/Conductor/Count.lean"] })).flat();
+    assert.deepStrictEqual(found.map(d => [d.name, d.module, d.filePath, d.lineNumber]), [
+      ["Conductor.count", "Conductor.Count", "Lean/Conductor/Count.lean", 7],
+      ["rows", "Conductor.Rows", "Lean/Conductor/Rows.lean", 2],
+      ["Conductor.Input", "Conductor.Input", "Lean/Conductor/Input.lean", 2]]);
+    assert.deepStrictEqual(fetched, ["Lean/Conductor/Count.lean", "Lean/Conductor/Rows.lean", "Lean/Conductor/Input.lean"], "and no file is asked for that is not there");
+    assert.deepStrictEqual(asked, [`https://github.com/o/conductor/tree-list/${sha}`], "the list of files is asked for once");
+  } finally {
+    context.fetchText = realFetchText;
+    context.getFileText = realGetFileText;
+  }
+})());
+
+// Which of a repository's files a module is. The layouts are those of real repositories.
+{
+  const layout = (...paths) => ({
+    all: new Set(paths.filter(p => p.endsWith('.lean'))),
+    byName: paths.filter(p => p.endsWith('.lean')).reduce((m, p) => { const n = p.split('/').pop(); return m.set(n, [...(m.get(n) || []), p]); }, new Map()),
+    projects: paths.filter(p => /(^|\/)lakefile\.(lean|toml)$/.test(p)).map(p => p.replace(/[^/]*$/, ''))
+  });
+  const find = context.moduleFile;
+  const top = layout('lakefile.toml', 'PFR.lean', 'PFR/Main.lean', 'PFR/Mathlib/Data/Set/Card.lean', 'PFR/Tactic/Aesop.lean');
+  assert.strictEqual(find('PFR.Main', 'PFR.lean', top), 'PFR/Main.lean');
+  assert.strictEqual(find('PFR.Mathlib.Data.Set.Card', 'PFR/Main.lean', top), 'PFR/Mathlib/Data/Set/Card.lean');
+  assert.strictEqual(find('Mathlib.Data.Set.Card', 'PFR/Mathlib/Data/Set/Card.lean', top), null, "Mathlib's file, not what the project adds to it");
+  assert.strictEqual(find('Aesop', 'PFR/Main.lean', top), null);
+  assert.strictEqual(find('PFR.Gone', 'PFR/Main.lean', top), null, 'a file that is not there is not asked for');
+  const folder = layout('lakefile.toml', 'Lean/Checks.lean', 'Lean/Conductor.lean', 'Lean/Conductor/Basic.lean');
+  assert.strictEqual(find('Conductor.Basic', 'Lean/Conductor.lean', folder), 'Lean/Conductor/Basic.lean');
+  assert.strictEqual(find('Conductor', 'Lean/Checks.lean', folder), 'Lean/Conductor.lean');
+  assert.strictEqual(find('Lean.Elab', 'Lean/Conductor/Basic.lean', folder), null);
+  // Several source folders in one project, and tests named like what they test.
+  const many = layout('lakefile.lean', 'src/verso/Verso.lean', 'src/verso/Verso/Doc.lean', 'src/manual/VersoManual.lean', 'src/manual/VersoManual/Basic.lean',
+    'src/tests/VersoTests.lean', 'src/tests/VersoTests/VersoManual.lean', 'src/tests/VersoTests/Doc.lean');
+  assert.strictEqual(find('Verso.Doc', 'src/manual/VersoManual/Basic.lean', many), 'src/verso/Verso/Doc.lean');
+  assert.strictEqual(find('VersoManual', 'src/tests/VersoTests/Doc.lean', many), 'src/manual/VersoManual.lean');
+  assert.strictEqual(find('Aesop', 'AesopTest/Aesop.lean', layout('lakefile.toml', 'Aesop.lean', 'Aesop/Main.lean', 'AesopTest/Aesop.lean')), 'Aesop.lean');
+  // Lake projects of their own below the first: each has its own `Util`, or uses the first's.
+  const nested = layout('lakefile.toml', 'Util.lean', 'a/lakefile.toml', 'a/A.lean', 'a/Util.lean', 'b/lakefile.toml', 'b/B.lean', 'b/C.lean');
+  assert.strictEqual(find('Util', 'a/A.lean', nested), 'a/Util.lean');
+  assert.strictEqual(find('Util', 'b/B.lean', nested), 'Util.lean');
+  assert.strictEqual(find('C', 'b/B.lean', nested), 'b/C.lean');
+  assert.strictEqual(find('«my-lib».«A.B»', 'x/Main.lean', layout('x/my-lib/A.B.lean')), 'x/my-lib/A.B.lean');
+  // No list of the files: the folder of the importing file's own library, or the top.
+  assert.strictEqual(find('Conductor.Basic', 'Lean/Conductor/Count.lean', null), 'Lean/Conductor/Basic.lean');
+  assert.strictEqual(find('Batteries.Data.Fin', 'Batteries/Data/List.lean', null), 'Batteries/Data/Fin.lean');
+  assert.strictEqual(find('DifferentProofs.Basic', 'DifferentProofsBlueprint/Ch1.lean', null), 'DifferentProofs/Basic.lean');
+  assert.strictEqual(find('Mathlib.Order.Basic', 'A/B.lean', null), null);
+  assert.deepStrictEqual([...context.importsOf('module\n\npublic import A.B\nmeta import C\nimport all «my-lib».D -- why\npublic meta import Δ.x₁')], ['A.B', 'C', '«my-lib».D', 'Δ.x₁']);
+}
+
+/** A GitHub page with the content scripts in it: `worker(message, answer)` is the worker, `log` what is shown. */
+function lensPage(pathname, worker) {
+  const log = [];
+  const listeners = {};
+  const page = {
+    console, setTimeout, clearTimeout, location: { pathname },
+    document: { addEventListener: (type, f) => { listeners[type] = f; }, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], body: {} },
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, MutationObserver: function () { this.observe = () => {}; },
+    chrome: { runtime: { onMessage: { addListener: () => {} }, lastError: null, sendMessage: (message, cb) => worker(message, cb || (() => {})) },
+      storage: { local: { get: (k, cb) => cb({}), set: () => {} } } }
+  };
+  page.window = page; page.self = page; page.addEventListener = () => {};
+  page.VersoTooltipView = {
+    isPinned: false, isVisible: () => false, clearHideTimer: () => {}, scheduleHide: () => {},
+    showLoading: (token, rect, shade, what) => log.push(`${token}: ${what}`),
+    show: (data) => log.push(data.kind === 'namespace' || data.ambiguous ? data.docstring : `${data.name} at ${data.filePath}:${data.lineNumber}`), hide: () => log.push('hidden')
+  };
+  vm.createContext(page);
+  for (const f of ['content/builtins_db.js', 'content/lean_tokenizer.js', 'content/lean_terms.js', 'content/binder_context.js', 'content/term_hover.js', 'content/pr_scanner.js', 'content/content.js']) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', f), 'utf8'), page);
+  }
+  return { page, log, listeners };
+}
+const wait = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// A page hovered while the project's files are still being read, in parts.
+asyncChecks.push((async () => {
+  const sha = 'e'.repeat(40);
+  const asked = []; // PROJECT_DECLARATIONS, each answered when the test says so
+  const lookups = [];
+  const { page, log } = lensPage(`/o/r/blob/${sha}/Lean/A.lean`, (message, cb) => {
+    if (message.action === 'PROJECT_DECLARATIONS') asked.push({ message, answer: cb });
+    else if (message.action === 'LOOKUP_TOKEN') { lookups.push(message.token); cb(null); }
+    else cb(null);
+  });
+  for (let k = 0; k < 40 && !asked.length; k++) await wait(50); // (the page is read a moment after it loads)
+  assert.strictEqual(JSON.stringify(asked.map(a => a.message)), JSON.stringify([{ action: 'PROJECT_DECLARATIONS', sha, paths: ['Lean/A.lean'], owner: 'o', repo: 'r', ref: sha }]));
+  page.VersoBinderContext.contextFromDom = () => 'theorem t : near deep nowhere := by';
+  const hover = (token, fullChain = token) => {
+    log.length = 0;
+    page.VersoContentInternals.hovering(token);
+    page.VersoContentInternals.triggerHoverLookup({ token, subToken: token, chainUpToCursor: token, fullChain, linePrefix: '  x ', lineSuffix: '', boundingRect: {}, shade: [], textNode: {}, column: 2 });
+  };
+  const decl = (name, lineNumber) => ({ name, declaredAs: name, shortName: name, kind: 'def', typeSignature: name, filePath: 'Lean/B.lean', lineNumber, source: 'project' });
+
+  hover('deep');
+  await wait(260);
+  assert.deepStrictEqual(log, ["deep: Reading the project's files..."], 'a hover that has to wait says so');
+  asked[0].answer({ declarations: [decl('near', 3)], more: 'x1' });
+  await wait(5);
+  assert.strictEqual(asked.length, 2, 'the next part is asked for');
+  assert.strictEqual(asked[1].message.more, 'x1');
+  assert.strictEqual(log.length, 1, 'and the hover goes on waiting');
+  hover('near');
+  assert.deepStrictEqual(log, ['near at Lean/B.lean:3'], 'a name of the first part is there while the others are read');
+  hover('deep');
+  asked[1].answer({ declarations: [decl('deep', 70)], more: 'x1' });
+  await wait(5);
+  assert.deepStrictEqual(log, ['deep at Lean/B.lean:70'], 'shown with the part it is in');
+  await wait(200);
+  assert.strictEqual(log.length, 1, 'and no sign of waiting comes after it');
+  hover('nowhere');
+  assert.deepStrictEqual(lookups, [], 'a name the project may still have is not looked up elsewhere yet');
+  asked[2].answer({ declarations: [] });
+  await wait(5);
+  assert.deepStrictEqual([...lookups, ...log], ['nowhere', 'hidden'], 'then it is, and the card goes when it is found nowhere');
+  assert.strictEqual(asked.length, 3);
+  // The first part of `Local.deep`, in the project's `namespace Conductor`: the namespace `Conductor.Local`.
+  page.LeanPRScanner.addDeclarations([decl('Conductor.Local.other', 1), decl('Conductor.Local.deep', 2), decl('Conductor.Localized.x', 3)]);
+  hover('Local', 'Local.deep');
+  assert.deepStrictEqual(log, ['A namespace of this project. Some of its declarations:\n\n- `Conductor.Local.deep`\n- `Conductor.Local.other`']);
+  page.VersoContentInternals.hovering(null);
+})());
+
+// Which declaration a name means depends on where it is written. (The two files compile, and what is
+// expected here is what Lean's `.ilean` of `P/Main.lean` says each name is.)
+asyncChecks.push((async () => {
+  const base = [
+    'namespace Outer',
+    '/-- Outer\'s. -/',
+    'def size : Nat := 1',
+    'protected def length : Nat := 2',
+    'private def hidden : Nat := 3',
+    'namespace Inner',
+    'def size : Nat := 4',
+    'def depth : Nat := 5',
+    'end Inner',
+    'end Outer',
+    '',
+    'namespace Other',
+    'def size : Nat := 6',
+    'def hidden : Nat := 7',
+    'def weight : Nat := 8',
+    'end Other',
+    '',
+    '/-- A packing. -/',
+    'structure Packing (d : Nat) where',
+    '  /-- Its centers. -/',
+    '  centers : List Nat',
+    '  radius : Nat',
+    '',
+    'theorem Packing.symm {d : Nat} (P : Packing d) : P.radius = P.radius := rfl',
+    'theorem BitVec.mine (x : BitVec 8) : x = x := rfl',
+    'axiom sizeℤ! : Outer.size = 1'
+  ];
+  const main = [
+    'import P.Base',
+    '',
+    '/-- A periodic one. -/',
+    'structure Periodic (d : Nat) extends Packing d where',
+    '  lattice : Nat',
+    '',
+    'abbrev Standard := Periodic 3',
+    '',
+    'namespace Outer',
+    'theorem outside : size = 1 := rfl',
+    'theorem fromTop : _root_.Other.size = 6 := rfl',
+    'theorem part : Inner.depth = 5 := rfl',
+    'namespace Inner',
+    'theorem inside : size = 4 := rfl',
+    'end Inner',
+    'open Inner in',
+    'theorem opened : depth = 5 := rfl',
+    'end Outer',
+    '',
+    'section',
+    'open Outer',
+    '  Other',
+    'theorem unhidden : hidden = 7 := rfl',
+    'theorem early : weight = 8 := rfl',
+    'end',
+    '',
+    'open Other (weight) in',
+    'theorem listed : weight = 8 := rfl',
+    '',
+    'open Outer List in',
+    'theorem guarded (l : List Nat) : length l = length l := rfl',
+    '',
+    'theorem fields (P : Periodic 2) (S : Standard) : P.centers = P.toPacking.centers ∧ S.radius = S.radius := ⟨rfl, rfl⟩',
+    '',
+    'theorem own (P : Packing 2) : P.radius = P.radius := P.symm',
+    '',
+    'theorem library (a b : Nat) (h : a = b) : b = a := h.symm',
+    'theorem either (a b : Nat) (h : a = b) : b = a := (id h).symm',
+    'theorem rare (P : Packing 2) : (id P).radius = P.radius := rfl',
+    'theorem bits (x : BitVec 8) : x = x := BitVec.mine x',
+    '',
+    'namespace Other',
+    'theorem continued : Outer.size + 5 =',
+    '    size := rfl',
+    'theorem wrapped : Nat.le',
+    '    size',
+    '    size := Nat.le_refl 6',
+    'theorem within : True := by',
+    '  have : Outer.size + 5 =',
+    '      size := rfl',
+    '  trivial',
+    'end Other',
+    '',
+    'def made : Periodic 2 where',
+    '  centers := []',
+    '  radius := Outer.size',
+    '  lattice := 1',
+    '',
+    'theorem marked : Outer.size = 1 := sizeℤ!',
+    '',
+    'open Other in',
+    'open Outer hiding size in',
+    'theorem without : size = 6 := rfl',
+    '',
+    'open Outer Inner in',
+    'theorem chained : depth = 5 := rfl',
+    '',
+    'namespace Outer',
+    'mutual',
+    'def even : Nat → Bool',
+    '  | 0 => true',
+    '  | n + 1 => odd n',
+    'def odd : Nat → Bool',
+    '  | 0 => false',
+    '  | n + 1 => even n',
+    'end',
+    'theorem later : size = 1 := rfl',
+    'theorem last (h : odd 1 = even 0) : even 0 = odd 1 := h.symm',
+    'end Outer',
+    '',
+    'def weight : Nat := 9'
+  ];
+  const texts = { 'P/Base.lean': base.join('\n'), 'P/Main.lean': main.join('\n') };
+  const sha = 'f'.repeat(40);
+  const loogle = [];
+  const scopes = [];
+  let library = {};
+  const { page, log, listeners } = lensPage(`/o/r/blob/${sha}/P/Main.lean`, (message, cb) => {
+    if (message.action === 'PROJECT_DECLARATIONS') {
+      const all = ['P/Main.lean', 'P/Base.lean'].flatMap((file) => prScanner.scanSource(texts[file], file));
+      cb({ declarations: message.repo === 'r' ? JSON.parse(JSON.stringify(all)) : [] });
+    } else if (message.action === 'FILE_SCOPE') {
+      const { path: file, line } = message.fileRef;
+      scopes.push(line);
+      setTimeout(() => cb(JSON.parse(JSON.stringify({ scope: scopeAt(texts[file], line), variables: prScanner.variablesAt(texts[file], line) }))));
+    } else if (message.action === 'LOOKUP_TOKEN') {
+      loogle.push(message.token);
+      cb(library[message.token] ? { success: true, data: library[message.token] } : null);
+    } else cb(null);
+  });
+  page.VersoBinderContext.contextFromDom = (node) => page.VersoBinderContext.declarationContext(node.lines, node.line - 1);
+  page.VersoBinderContext.fileRefFromDom = (node) => ({ owner: 'o', repo: 'r', ref: sha, sha, side: 'right', path: 'P/Main.lean', line: node.line });
+  for (let k = 0; k < 40 && !page.LeanPRScanner.read.size; k++) await wait(50);
+  /** Hovers the `nth` `word` of a line: what is shown last, and what Loogle was asked for. */
+  const hover = async (line, word, nth = 1) => {
+    const text = main[line - 1];
+    const at = [...text.matchAll(new RegExp(`(?<![\\p{L}_])${word}(?![\\p{L}_])`, 'gu'))][nth - 1].index;
+    const t = page.LeanTokenizer.extractTokenFromLine(text, at);
+    log.length = 0;
+    loogle.length = 0;
+    scopes.length = 0;
+    page.VersoContentInternals.hovering(t.token);
+    page.VersoContentInternals.triggerHoverLookup({ token: t.token, subToken: t.subToken, chainUpToCursor: t.chainUpToCursor, fullChain: t.fullChain,
+      tacticPosition: page.LeanTokenizer.isTacticPosition(text.slice(0, t.start)), linePrefix: text.slice(0, t.start), tokenText: text.slice(t.start, t.end), lineSuffix: text.slice(t.end),
+      column: t.subStart, columnEnd: t.subEnd, boundingRect: {}, shade: [], textNode: { line, lines: main } });
+    await wait(10);
+    assert(scopes.length <= 1, 'what holds at the line is asked for once');
+    return { shown: log[log.length - 1], asked: [...loogle] };
+  };
+  const at = (name) => {
+    const [file, lines] = name[0] === '/' ? ['P/Main.lean', main] : ['P/Base.lean', base];
+    const [full, line] = name.replace('/', '').split(' < ');
+    return `${full} at ${file}:${lines.indexOf(line) + 1}`;
+  };
+  const SIZE = { outer: 'Outer.size < def size : Nat := 1', inner: 'Outer.Inner.size < def size : Nat := 4', other: 'Other.size < def size : Nat := 6' };
+  const DEPTH = 'Outer.Inner.depth < def depth : Nat := 5';
+  const WEIGHT = 'Other.weight < def weight : Nat := 8';
+  const CENTERS = 'Packing.centers <   centers : List Nat';
+  const RADIUS = 'Packing.radius <   radius : Nat';
+  for (const [line, word, nth, meant, why] of [
+    [10, 'size', 1, SIZE.outer, 'the namespace around it'],
+    [14, 'size', 1, SIZE.inner, 'the innermost one first'],
+    [11, 'size', 1, SIZE.other, '`_root_`'],
+    [12, 'depth', 1, DEPTH, 'a name that starts in a namespace around it'],
+    [17, 'depth', 1, DEPTH, 'an `open` of a name from the namespace around it'],
+    [23, 'hidden', 1, 'Other.hidden < def hidden : Nat := 7', "not another file's `private` one; and an `open` goes on on the next line"],
+    [24, 'weight', 1, WEIGHT, 'not one that is declared further down'],
+    [27, 'weight', 1, WEIGHT, 'a name listed by an `open`'],
+    [28, 'weight', 1, WEIGHT, 'opened by that name only'],
+    [33, 'centers', 1, CENTERS, 'a field of what the structure extends'],
+    [33, 'toPacking', 1, '/Periodic.toPacking < structure Periodic (d : Nat) extends Packing d where', 'the projection to it'],
+    [33, 'centers', 2, CENTERS, 'and a field after that'],
+    [33, 'radius', 1, RADIUS, 'a field of what a type is an abbreviation of'],
+    [35, 'symm', 1, 'Packing.symm < theorem Packing.symm {d : Nat} (P : Packing d) : P.radius = P.radius := rfl', "the project's, by the type of what is before it"],
+    [39, 'radius', 1, RADIUS, 'a name few types have, of a term whose type is not known'],
+    [44, 'size', 1, SIZE.other, 'the last line of a statement is no field'],
+    [47, 'size', 1, SIZE.other, 'nor is it after a line without an operator'],
+    [50, 'size', 1, SIZE.other, 'nor is that of a `have`'],
+    [55, 'centers', 1, CENTERS, 'a field being given'],
+    [56, 'radius', 1, RADIUS, 'and the next'],
+    [57, 'lattice', 1, '/Periodic.lattice <   lattice : Nat', "and the structure's own"],
+    [59, 'sizeℤ!', 1, 'sizeℤ! < axiom sizeℤ! : Outer.size = 1', 'an axiom, and a name with `ℤ` and `!`'],
+    [62, 'size', 1, SIZE.outer, 'a name an `open` leaves out'],
+    [63, 'size', 1, SIZE.other, 'which is not meant then'],
+    [66, 'depth', 1, DEPTH, 'an `open` of a name from the one before it'],
+    [77, 'size', 1, SIZE.outer, 'after the `end` of a `mutual`'],
+    [78, 'even', 1, '/Outer.even < def even : Nat → Bool', 'and one declared in it'],
+    [72, 'odd', 1, '/Outer.odd < def odd : Nat → Bool', 'which know each other'],
+    [75, 'even', 1, '/Outer.even < def even : Nat → Bool', 'both ways']
+  ]) {
+    const { shown, asked } = await hover(line, word, nth);
+    assert.deepStrictEqual([shown, asked], [at(meant), []], `${why}: ${main[line - 1].trim()}`);
+  }
+
+  // Names the library has too are asked of Loogle; the project's is what is left, or one of several.
+  assert.deepStrictEqual(await hover(31, 'length', 1), { shown: 'hidden', asked: ['length'] }, '`Outer.length` is `protected`: not meant by `length`');
+  assert.deepStrictEqual((await hover(37, 'symm')).asked, ['Eq.symm'], "a library type's own field");
+  library = { 'Eq.symm': { name: 'Eq.symm', filePath: 'Init', lineNumber: 1 } };
+  assert.strictEqual((await hover(37, 'symm')).shown, 'Eq.symm at Init:1');
+  const either = await hover(38, 'symm');
+  assert.strictEqual(either.asked.length, 1, 'a name many types have, of a term whose type is not known');
+  assert.strictEqual(either.shown, at('Packing.symm < theorem Packing.symm {d : Nat} (P : Packing d) : P.radius = P.radius := rfl'), "the project's when Loogle has none");
+  library = { [either.asked[0]]: { name: 'symm', kind: 'ambiguous', ambiguous: true, docstring: 'Several:\n\n- `Eq.symm`\n- `Iff.symm`' } };
+  assert.strictEqual((await hover(38, 'symm')).shown, 'Several:\n\n- `Packing.symm` (this project: `P/Base.lean:24`)\n- `Eq.symm`\n- `Iff.symm`', 'and else one of those it may be');
+
+  // A namespace of the project's own is known here: nobody is asked. One of the library's may be a type.
+  const outer = await hover(43, 'Outer');
+  assert.deepStrictEqual([outer.shown.split('\n')[0], outer.asked], ['A namespace of this project. Some of its declarations:', []]);
+  library = {};
+  assert.deepStrictEqual(await hover(40, 'BitVec', 2), { shown: 'A namespace of this project. Some of its declarations:\n\n- `BitVec.mine`', asked: ['BitVec'] });
+  library = { BitVec: { name: 'BitVec', kind: 'structure', filePath: 'Init', lineNumber: 2 } };
+  assert.strictEqual((await hover(40, 'BitVec', 2)).shown, 'BitVec at Init:2', 'a type of the library that the project says more about');
+
+  // Another project, which GitHub goes to without loading the page anew: nothing of this one is meant there.
+  assert.strictEqual(page.LeanPRScanner.find('Outer.size').lineNumber, 3);
+  page.location.pathname = `/o/elsewhere/blob/${'a'.repeat(40)}/Q.lean`;
+  listeners['turbo:load']();
+  for (let k = 0; k < 40 && page.LeanPRScanner.find('Outer.size'); k++) await wait(50);
+  assert.strictEqual(page.LeanPRScanner.find('Outer.size'), null);
+  page.VersoContentInternals.hovering(null);
+})());
 
 // 17. Every message the worker handles works end to end (no network in tests: lookups find nothing).
 console.log("17. Testing the worker's message handlers...");
@@ -920,6 +1350,7 @@ const sampleRequests = {
   EXACT_HOVER: { fileRef: null },
   HELPER_RUN: { owner: 'o', repo: 'r', paths: ['A.lean'] },
   FILE_VARIABLE: { name: 'hT', fileRef: null },
+  FILE_SCOPE: { fileRef: null },
   FILE_INSTANCES: { fileRef: null },
   NOTATION_DOC: { name: '«term_+_»' },
   VERSO_REGIONS: { fileRef: null }
@@ -5158,6 +5589,16 @@ console.log("23. Testing the file outline, #where and placement hints...");
   assert.strictEqual(O.whereText(O.contextAt(src, 39, entries)), 'open Set Filter  -- line 6', 'after the namespace closes');
   assert.strictEqual(O.contextAt(src, 3, entries).decl, null, 'not in a declaration');
 
+  // `mutual` and `meta section` have an `end` of their own: the namespace around them goes on.
+  const blocks = ['namespace A', 'mutual', 'def f : Nat → Nat := g', 'def g : Nat → Nat := f', 'end', 'public meta section', 'def h : Nat := 1', 'end', 'def last : Nat := 2', 'end A', 'def out : Nat := 3'].join('\n');
+  const inBlocks = O.outline(blocks);
+  same(inBlocks.filter((e) => e.kind === 'decl').map((e) => [e.fullName, e.depth]), [['A.f', 2], ['A.g', 2], ['A.h', 2], ['A.last', 1], ['out', 0]]);
+  assert.strictEqual(O.whereText(O.contextAt(blocks, 3, inBlocks)), 'namespace A  -- line 1\n  mutual  -- line 2');
+  assert.strictEqual(O.whereText(O.contextAt(blocks, 9, inBlocks)), 'namespace A  -- line 1');
+  same([...context.LeanPRScanner.scanSource(blocks, 'A.lean')].map((d) => [d.name, d.since]), [['A.f', 2], ['A.g', 2], ['A.h', 7], ['A.last', 9], ['out', 11]],
+    'those of a `mutual` block can be meant from its start');
+  same([3, 7, 9, 11].map((l) => [...context.scopeAt(blocks, l)].map((o) => o.ns)), [['A'], ['A'], ['A'], []]);
+
   // Mathlib's module system: `module` and `public import` lines are the header; a section's
   // `#where` line is written as in the file.
   const moduleSrc = ['module', '', 'public import Mathlib.A', 'public meta import Mathlib.B', 'import Mathlib.C', '',
@@ -6023,7 +6464,7 @@ async function privateRepositoryChecks() {
   context.chrome.tabs = {
     sendMessage: (tab, message, options, cb) => {
       asked.push([tab, message.action, options.frameId, message.ref || message.sha]);
-      cb(message.action === 'GITHUB_REF_COMMIT' ? { sha: 'c'.repeat(40) } : { text: 'def x : Nat := 1' });
+      cb({ GITHUB_REF_COMMIT: { sha: 'c'.repeat(40) }, GITHUB_FILE_LIST: { paths: ['A.lean', 'Lib/B.lean', 'sub/lakefile.toml'] } }[message.action] || { text: 'def x : Nat := 1' });
     }
   };
   try {
@@ -6032,6 +6473,20 @@ async function privateRepositoryChecks() {
     assert.strictEqual(await context.getRefCommit('o', 'priv', 'feat/x'), 'c'.repeat(40));
     assert.strictEqual(await context.getFileText({ owner: 'o', repo: 'priv', ref: 'feat/x', path: 'A.lean' }), 'def x : Nat := 1');
     assert.deepStrictEqual(asked, [[9, 'GITHUB_REF_COMMIT', 0, 'feat/x'], [9, 'READ_GITHUB_FILE', 0, 'c'.repeat(40)]]);
+    // Its other files are asked of the page at once, not of the addresses that did not answer.
+    const addresses = [];
+    context.fetchText = async (url) => { addresses.push(url); return null; };
+    assert.strictEqual(await context.getFileText({ owner: 'o', repo: 'priv', sha: 'c'.repeat(40), path: 'B.lean' }), 'def x : Nat := 1');
+    assert.deepStrictEqual(addresses, []);
+    // So is the list of them, when GitHub does not give it to the worker.
+    const files = await context.leanFiles({ owner: 'o', repo: 'priv', sha: 'c'.repeat(40) });
+    assert.deepStrictEqual([[...files.all], [...files.projects]], [['A.lean', 'Lib/B.lean'], ['sub/']]);
+    assert.deepStrictEqual(addresses, [`https://github.com/o/priv/tree-list/${'c'.repeat(40)}`]);
+    // With no such page either, the API is asked (of a public repository).
+    context.chrome.tabs.sendMessage = (tab, message, options, cb) => cb(null);
+    context.fetchText = async (url) => (url.startsWith('https://api.github.com/repos/o/pub/git/trees/') ? JSON.stringify({ tree: [{ path: 'P.lean' }, { path: 'docs' }] }) : null);
+    assert.deepStrictEqual([...(await context.leanFiles({ owner: 'o', repo: 'pub', sha: 'c'.repeat(40) })).all], ['P.lean']);
+    assert.strictEqual(await context.leanFiles({ owner: 'o', repo: 'pub', sha: 'main' }), null, 'a commit only');
   } finally {
     context.fetchText = realFetchText;
     delete context.chrome.tabs;
@@ -6039,7 +6494,43 @@ async function privateRepositoryChecks() {
   console.log("   ✓ Private repositories read through the user's GitHub page verified.\n");
 }
 
-Promise.all(asyncChecks).then(privateRepositoryChecks).then(() => {
+/** What the worker looks up for a name of the library, by the `open`s at its line. */
+async function openedNameChecks() {
+  const real = [context.loogleExact, context.exportedClassField, context.getFileText, context.fetchText];
+  context.loogleExact = async (name) => (/^(?:UpperHalfPlane|Complex)\.I$/.test(name) ? { name, type: ' : ℂ', doc: '', module: 'M' } : null);
+  context.exportedClassField = async () => null;
+  try {
+    const meant = (...opens) => context.resolveInScope('I', scopeAt([...opens, 'x'].join('\n'), opens.length + 1), '');
+    const both = await meant('open Complex', 'open UpperHalfPlane');
+    assert(both.ambiguous && /`UpperHalfPlane\.I`[\s\S]*`Complex\.I`/.test(both.docstring), both.docstring);
+    assert.strictEqual((await meant('open Complex', 'open UpperHalfPlane hiding I')).name, 'Complex.I');
+
+    // In the project's own namespaces there is none to look for (nor is anyone told what they are
+    // called), once all its files are read; a namespace of the library's is looked in as well.
+    const sources = { 'P/A.lean': 'import P.B\nnamespace Secret\nopen Hidden Finset\ntheorem a : Fact True := x', 'P/B.lean': 'def Secret.Hidden.b : ℕ := 1\ntheorem Finset.mine : True := trivial' };
+    const asked = [];
+    context.loogleExact = async (name) => { asked.push(name); return name === 'Fact' ? { name, type: ' (p : Prop) : Prop', doc: '', module: 'M' } : null; };
+    const look = async (repo, files, read = true) => {
+      context.getFileText = async (ref) => files[ref.path] || null;
+      context.fetchText = async (url) => (url.includes('/tree-list/') ? JSON.stringify({ paths: ['P/A.lean', 'P/B.lean'] }) : null);
+      const [owner, name] = repo.split('/');
+      const at = { owner, repo: name, sha: '9'.repeat(40) };
+      if (read) for (let more; ;) { const part = await context.projectDeclarations({ ...at, ref: 'main', paths: ['P/A.lean'], more }); if (!(more = part.more)) break; }
+      asked.length = 0;
+      await context.lookupInFileScope('Fact', { ...at, side: 'right', path: 'P/A.lean', line: 4 }, '');
+      return [...asked].sort();
+    };
+    assert.deepStrictEqual(await look('o/all', sources), ['Fact', 'Finset.Fact']);
+    const everywhere = ['Fact', 'Finset.Fact', 'Hidden.Fact', 'Secret.Fact'];
+    assert.deepStrictEqual(await look('o/unread', sources, false), everywhere, 'what is whose is not known yet');
+    assert.deepStrictEqual(await look('o/part', { 'P/A.lean': sources['P/A.lean'] }), everywhere, 'nor when a file could not be read');
+    assert.deepStrictEqual(await look('leanprover-community/mathlib4', sources), everywhere, 'nor in Mathlib, whose imports are not read');
+  } finally {
+    [context.loogleExact, context.exportedClassField, context.getFileText, context.fetchText] = real;
+  }
+}
+
+Promise.all(asyncChecks).then(privateRepositoryChecks).then(openedNameChecks).then(() => {
   console.log("   ✓ Rewrite replay verified.\n");
   if (notRun.length) {
     console.log(`   ! NOT RUN (${notRun.length}), for want of a working sandbox here. LEAN_LENS_REQUIRE_SANDBOX=1 makes each a failure:`);

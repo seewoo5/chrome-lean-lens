@@ -5,6 +5,250 @@
  */
 
 (function () {
+  // The last parts of names that 20 or more types of Lean's core, Batteries and Mathlib have
+  // (counted in a build of Mathlib of 2026-12-09, without generated names).
+  const COMMON_FIELDS = new Set(`
+    Arbitrary Context Hom Rel State X abs add addCommGroup addCommMonoid adj adjunction aemeasurable
+    aestronglyMeasurable algHom_ext algebra all and anti antisymm append apply arsinh assoc associator baseChange
+    basis biUnion bijective bind borelSpace bot canLift cancel_left cancel_right card cast category cexp clm_comp
+    clog closure cocone codRestrict coe coe_add coe_bot coe_comap coe_comp coe_copy coe_div coe_iInf coe_id
+    coe_inf coe_inj coe_injective coe_inv coe_map coe_mk coe_mk' coe_mul coe_natCast coe_neg coe_of coe_ofClass
+    coe_one coe_pow coe_prod coe_sInf coe_smul coe_sub coe_subtype coe_sup coe_top coe_trans coe_zero
+    colimitCocone comap comap_comap comap_comp comap_id comap_top comm commMonoid commRing comp comp_assoc comp_id
+    comp_left comp_right compactSpace compl comp₂ condition congr congr' congr_fun congr_of_eventuallyEq
+    congr_right conj cons const const_mul const_smul contDiff continuous continuousAt continuousOn continuousSMul
+    continuousWithinAt copy copy_eq cos countable cpow curry decidable deriv desc diff differentiableAt
+    differentiableOn dist dist_eq distribMulAction div div_const domRestrict drop dual empty encodable eq equiv
+    equivalence erase eta eval exists exp ext ext' extend fac filter finite finsetProd fintype flip forall forget
+    forget_map free fst fullyFaithful funLike functor gc_map_comap get gi hasFDerivAt hasLimit hasLimitsOfShape
+    head hom homEquiv homMk hom_comp hom_ext hom_id hom_ofHom iInf iInter iSup iUnion id id_comp iff im image imp
+    inclusion ind induced induction induction_on inf infinite inhabited injective inl inner inr insert integrable
+    inter inv inverse inv₀ isCentralScalar isClosed isColimit isCompact isEmpty isScalarTower iso isoMk iterate
+    ker le left leftUnitor length lift lift' lift_comp_of lift_mk lift_of lift_unique limitCone linearEquiv
+    linearOrder log lt map map' mapEquiv mapIso map_add map_bot map_comp map_comp_map map_eq map_iSup map_id
+    map_inf map_injective map_le_iff_le_comap map_map map_mk map_mono map_mul map_neg map_one map_smul map_sub
+    map_sup map_surjective map_top map_zero map₂ matrix measurable mem mem_bot mem_carrier mem_comap mem_iInf
+    mem_inf mem_map mem_mk mem_prod mem_range mem_sInf mem_top merge min mk' mk_le_mk mk_one mk_surjective mk_zero
+    module mono mono_left monoid monotone mul mul' mulAction mulRight mul_const mul_left mul_right ne_zero neg nil
+    nonempty nonneg nontrivial norm obj of of_comp of_eq of_equiv of_finite of_injective of_inv of_isEmpty of_iso
+    of_le of_map of_subsingleton of_surjective one op opEquiv orderBot out over partialOrder pi piMap piecewise
+    pos postcomp pow precomp preimage prod prodEquiv prodMap prodMk prod_mono proj pullback quotient range re refl
+    refl_symm refl_trans reindex repr respectsIso restrict restrictScalars reverse rfl right rightUnitor ring rpow
+    run sInter sUnion self self_trans_symm setoid shrinkable sigma sin single singleton size smul smulCommClass
+    smul_const snd sqrt star sub subset subsingleton subtype subtypeVal subtype_injective succ sum sup surjective
+    swap symm symm_apply_eq symm_bijective symm_symm symm_trans_self tail take toFun top trans trans_refl
+    transpose triangle trivial ulift uncurry uniformContinuous union unique univ unop update w wellFoundedLT
+    whiskerLeft whiskerRight zero zero_mem zpow
+  `.trim().split(/\s+/));
+
+  // What 10 or more names of the library start with (`Finset.…`), counted there too.
+  const LIBRARY_NAMESPACES = new Set(`
+    ADEInequality AEMeasurable AList Abelianization AbsoluteValue AbsolutelyContinuousOnInterval Absorbent Absorbs
+    AbstractCompletion AbstractMeasure AbstractSimplicialComplex Acc AccPt Action AddAction AddActionHom AddAut
+    AddChar AddCircle AddCommGroup AddCommGrpCat AddCommMonCat AddCommMonoid AddCommute AddCon AddConjClasses
+    AddConstEquiv AddConstMap AddConstMapClass AddEquiv AddEquivClass AddGroup AddGroupExtension AddGroupFilterBasis
+    AddGroupNorm AddGroupSeminorm AddGroupSeminormClass AddGroupTopology AddGrpCat AddHom AddLECancellable
+    AddLocalization AddMagma AddMagmaCat AddMemClass AddMonCat AddMonoid AddMonoidAlgebra AddMonoidHom
+    AddMonoidHomClass AddOpposite AddOreLocalization AddQuantale AddRightCancelMonoid AddSemiconjBy AddSemigroup
+    AddSemigroupIdeal AddSemigrp AddSubgroup AddSubgroupClass AddSubmonoid AddSubmonoidClass AddSubsemigroup
+    AddTorsor AddUnits AddValuation Additive AdicCompletion AdjoinRoot Aesop Affine AffineBasis AffineEquiv
+    AffineIndepOn AffineIndependent AffineIsometry AffineIsometryEquiv AffineMap AffineSpace AffineSubspace
+    AkraBazziRecurrence AlexDisc Alexandrov AlgCat AlgEquiv AlgHom AlgHomClass Algebra AlgebraNorm Algebraic
+    AlgebraicClosure AlgebraicGeometry AlgebraicIndependent AlgebraicTopology AlternatingMap AnalyticAt AnalyticOn
+    AnalyticOnNhd AnalyticWithinAt And AntilipschitzWith AntisymmRel Antitone AntitoneOn Antivary AntivaryOn
+    ApplicativeTransformation ApproximatesLinearOn Archimedean ArchimedeanClass ArchimedeanOrder ArithmeticFunction
+    Array Associated Associates Asymptotics AugmentedSimplexCategory BEq BaireMeasurableSet Balanced Basis Batteries
+    BddAbove BddBelow BddDistLat BddLat BddOrd Behrend Besicovitch BesselPotentialSpace BialgCat BialgEquiv BialgHom
+    Bialgebra Bicategory Bifunctor BigOperators BiheytingHom Bimod BinaryTree Bipointed BirdDet BitVec Bitraversable
+    Bool BoolAlg BoolRing BooleanAlgebra BooleanRing BooleanSubalgebra Booleanisation Bornology BotHom
+    BoundedContinuousFunction BoundedLatticeHom BoundedOrderHom BoundedVariationOn BoundingSieve BoxIntegral
+    BumpCovering Bundle ByteArray ByteSlice CFC CFilter CPolynomialAt CPolynomialOn CStarAlgebra CStarMatrix
+    CStarModule CStarRing Cache CanonicallyOrderedAdd CantorBendixson CantorScheme Cardinal CartanMatrix
+    CategoryTheory CauSeq Cauchy CauchyFilter CauchySeq CentroidHom ChainCompletePartialOrder ChainComplex Char
+    CharP CharTwo CharZero CharacterModule ChartedSpace ChartedSpaceCore Chebyshev ChevalleyThm Choose Circle
+    CircleDeg1Lift CircleIntegrable Class ClassGroup Classical Cli CliffordAlgebra CliffordAlgebraComplex
+    CliffordAlgebraQuaternion ClopenUpperSet ClosedAddSubgroup ClosedSubgroup ClosedSubmodule ClosureOperator
+    ClusterPt CoalgCat CoalgEquiv CoalgHom Coalgebra CoassocSimps CochainComplex CocompactMap Codisjoint Coheyting
+    CoheytingHom Colex Collinear Combinatorics CommAlgCat CommBialgCat CommCStarAlgebra CommGroup CommGrpCat
+    CommHopfAlgCat CommMonCat CommMonoid CommRing CommRingCat CommSemiRingCat CommSemiring Commute CompHaus
+    CompHausLike CompactCoherentification CompactConvergenceCLM CompactExhaustion CompactlyGenerated
+    CompactlySupportedContinuousMap Compactum Complementeds CompleteLat CompleteLattice CompleteLatticeHom
+    CompleteLinearOrder CompleteOrthogonalIdempotents CompleteSublattice Complex ComplexShape Composition
+    CompositionAsSet CompositionSeries Computability Computable ComputablePred Computation Con ConcaveOn Concept
+    Condensed CondensedMod CondensedSet ConditionallyCompleteLinearOrder ConditionallyCompleteLinearOrderedField
+    Configuration CongruenceSubgroup Congruent ConjAct ConjClasses ConjRootClass ConnectedComponents ContAction
+    ContDiff ContDiffAt ContDiffBump ContDiffMapSupportedIn ContDiffOn ContDiffPointwiseHolderAt ContDiffWithinAt
+    ContIntertwiningMap ContMDiff ContMDiffAt ContMDiffMap ContMDiffOn ContMDiffSection ContMDiffWithinAt
+    ContRepresentation ContT ContextFreeGrammar ContextFreeRule Continuous ContinuousAddEquiv ContinuousAddMonoidHom
+    ContinuousAffineEquiv ContinuousAffineMap ContinuousAlgEquiv ContinuousAlgHom ContinuousAlternatingMap
+    ContinuousAt ContinuousCohomology ContinuousGeneratedByCat ContinuousLinearEquiv ContinuousLinearMap
+    ContinuousLinearMapWOT ContinuousMap ContinuousMapZero ContinuousMonoidHom ContinuousMulEquiv
+    ContinuousMultilinearMap ContinuousOn ContinuousOpenMap ContinuousOrderHom ContinuousSMul ContinuousWithinAt
+    ContractingWith Convex ConvexBody ConvexCone ConvexOn Convexity CountableInfClosed CountableSupClosed CovBy
+    CovariantDerivative CoxeterMatrix CoxeterSystem CpltSepUniformSpace Ctop Cubic CurveIntegrable CuspForm
+    CuspFormClass Cycle CyclotomicRing DFA DFinsupp DFunLike DMatrix Decidable DedekindCut Delone Dense DenseRange
+    Denumerable Derivation Derivative DerivedCategory Descriptive DiffContOnCl DiffeologicalSpace Diffeology
+    Diffeomorph Differentiable DifferentiableAt DifferentiableOn DifferentiableWithinAt Differential Digraph
+    DihedralGroup Dilation DilationEquiv Dioph DirSupClosed DirSupClosedOn DirSupInacc DirSupInaccOn DirectLimit
+    DirectSum Directed DirectedOn DirichletCharacter DiscrTreeExt DiscreteConvolution DiscreteMeasurableSpace
+    DiscreteQuotient DiscreteTiling DiscreteTopology DiscreteUniformity Disjoint DistLat DistribMulAction
+    DistribMulActionHom Distribution Distributions DividedPowerAlgebra DividedPowers DivisibleHull DivisionRing
+    DomAddAct DomMulAct DoubleCentralizer DoubleCoset DoubleQuot DualNumber Dvd Dyadic DyckWord Dynamics EIO EMetric
+    EMetricSpace ENNReal ENat EReal EStateM EckmannHilton EisensteinSeries Encodable Eq Equicontinuous
+    EquicontinuousOn Equidecomp Equiv EquivFunctor EquivLike Equivalence Erased Ergodic EsakiaHom Euclidean
+    EuclideanDomain EuclideanGeometry EuclideanSpace EulerProduct EulerSine Even Except ExceptCpsT ExceptT Exists
+    ExistsAndEq ExistsContDiffBumpBase ExistsUnique ExpChar ExpGrowth ExteriorAlgebra FDRep FDerivMeasurableAux
+    FGModuleCat FGModuleRepr FP FaithfulSMul Fermat42 FiberBundle FiberBundleCore FiberPrebundle Field Filter
+    FilterBasis Fin Fin2 FinBddDistLat FinBoolAlg FinEnum FinPartOrd FinTopCat FinVec Finite FiniteAddGrp
+    FiniteArchimedeanClass FiniteDimensional FiniteField FiniteGaloisIntermediateField FiniteGrp
+    FiniteIndexNormalAddSubgroup FiniteIndexNormalSubgroup FiniteInter FiniteMulArchimedeanClass FiniteMultiplicity
+    Finmap Finpartition Finset Finsupp Fintype FintypeCat FirstOrder FixedDetMatrices FixedPoints Flag Float Float32
+    FloatArray FloorRing FloorSemiring Flow ForInStep FormalGroup FormalMultilinearSeries FourierTransform
+    FractionRing FractionalIdeal FrameHom FreeAbelianGroup FreeAddCommGroup FreeAddGroup FreeAddGroupBasis
+    FreeAddMagma FreeAddMonoid FreeAddSemigroup FreeAlgebra FreeCommGroup FreeCommRing FreeGroup FreeGroupBasis
+    FreeLieAlgebra FreeMagma FreeMonoid FreeRing FreeSemigroup FreeSimplexQuiver Frm FunLike FunOnFinite Function
+    FunctionField Functor FundamentalGroup FundamentalGroupoid FundamentalGroupoidFunctor GCDMonoid
+    GaloisCoinsertion GaloisConnection GaloisInsertion GaussianFourier GaussianInt GenContFract GenLoop
+    GeneralSchauderBasis GeneratedByTopCat Geometry GradedAlgHom GradedAlgebra GradedMonoid GradedRing GradedRingHom
+    GradedTensorProduct Graph GromovHausdorff Group GroupExtension GroupFilterBasis GroupLike GroupNorm
+    GroupSeminorm GroupTopology GroupWithZero GrpCat GrpWithZero HEq HNNExtension HVertexOperator HahnEmbedding
+    HahnModule HahnSeries Hamming HasCardinalLT HasCompactMulSupport HasCompactSupport HasDerivAt HasDerivAtFilter
+    HasDerivWithinAt HasFDerivAt HasFDerivAtFilter HasFDerivWithinAt HasFPowerSeriesAt HasFPowerSeriesOnBall
+    HasFPowerSeriesWithinAt HasFPowerSeriesWithinOnBall HasFTaylorSeriesUpTo HasFTaylorSeriesUpToOn HasFibers
+    HasFiniteFPowerSeriesAt HasFiniteFPowerSeriesOnBall HasGradientAt HasLineDerivAt HasLineDerivWithinAt
+    HasMFDerivAt HasMFDerivWithinAt HasProd HasStrictDerivAt HasStrictFDerivAt HasSum HasSumUniformlyOn Height
+    HeytAlg Heyting HeytingHom HilbertBasis Hindman HolderOnWith HolderWith Holor Homeomorph HomogeneousIdeal
+    HomogeneousLocalization HomogeneousSubsemiring Homogenization HomologicalComplex HomologicalComplexUpToQuasiIso
+    HomologicalComplex₂ HomotopicalAlgebra Homotopy HomotopyCategory HomotopyEquiv HomotopyGroup HopfAlgCat
+    HopfAlgebra HurwitzKernelBounds HurwitzZeta Hypergraph HypergraphLike Hyperreal IO ISize Id Ideal IdealFilter
+    Iff ImplicitFunctionData ImportGraph IncidenceAlgebra IncidenceSystem Inclusion IncompRel IndepMatroid
+    IndexedPartition IndiscreteTopology InfClosed InfHom InfTopHom Infinite InfiniteGalois InformationTheory
+    InitialSeg InnerProductGeometry InnerProductSpace Inseparable Int Int16 Int32 Int64 Int8 IntermediateField
+    Interval IntervalIntegrable InvImage InverseSystem Invertible Irrational Irreducible IsAbsoluteValue IsAddCyclic
+    IsAddFoelner IsAddFreimanHom IsAddFreimanIso IsAddKleinFour IsAddLeftRegular IsAddPGroup
+    IsAddQuotientCoveringMap IsAddRegular IsAddRightRegular IsAddTorsion IsAddTorsionFree IsAddUnit IsAdicComplete
+    IsAdjoinRoot IsAdjoinRootMonic IsAlgClosed IsAlgClosure IsAlgebraic IsAntichain IsApproximateAddSubgroup
+    IsApproximateSubgroup IsArtinian IsArtinianRing IsAtom IsBaseChange IsBezout IsBot IsBoundedBilinearMap
+    IsBoundedLinearMap IsBoundedSMul IsCHSHTuple IsCadlag IsCaglad IsCauSeq IsChain IsClopen IsClosed IsClosedMap
+    IsClub IsCoatom IsCofinal IsCofinalFor IsCompact IsCompactElement IsCompactOpenCovered IsCompactOperator
+    IsCompactSystem IsCompactlyGenerated IsCompl IsConj IsConjRoot IsConnected IsCoprime IsCountablyCompact
+    IsCovariantDerivativeOn IsCoveringMap IsCoveringMapOn IsCyclic IsCyclotomicExtension IsDecompositionField
+    IsDedekindDomain IsDenseEmbedding IsDenseInducing IsDiffImmersionAt IsDiscrete IsDiscreteValuationRing
+    IsEllipticNet IsEmpty IsEvenlyCovered IsExposed IsExtrFilter IsExtrOn IsExtreme IsField IsFoelner IsFormallyReal
+    IsFractionRing IsFreeAddGroup IsFreeGroup IsFreeGroupoid IsGLB IsGalois IsGaloisGroup IsGenericPoint IsGreatest
+    IsGroupLikeElem IsGδ IsHausdorff IsHeckeTriple IsHilbertSum IsHomeomorph IsIdempotentElem IsIntegral
+    IsIntegralClosure IsIntegrallyClosed IsIrreducible IsKleinFour IsLUB IsLeast IsLeftContinuous IsLeftRegular
+    IsLindelof IsLinearMap IsLinearSet IsLinearTopology IsLocalDiffeomorph IsLocalDiffeomorphAt IsLocalExtr
+    IsLocalExtrOn IsLocalFrameOn IsLocalHomeomorph IsLocalHomeomorphOn IsLocalMax IsLocalMaxOn IsLocalMin
+    IsLocalMinOn IsLocalRing IsLocalization IsLocalizedModule IsLocallyConstant IsLowerSet IsLprojection IsManifold
+    IsMax IsMaxChain IsMaxFilter IsMaxOn IsMin IsMinFilter IsMinOn IsModularLattice IsModuleTopology
+    IsMulCommutative IsMulFreimanHom IsMulFreimanIso IsMulTorsion IsMulTorsionFree IsNilpotent IsNoetherian
+    IsNoetherianRing IsNonarchimedean IsNonarchimedeanLocalField IsOfFinAddOrder IsOfFinOrder IsOpen IsOpenMap
+    IsOpenQuotientMap IsOrderBornology IsOrderedAddMonoid IsOrderedMonoid IsPGroup IsPRadical IsPathConnected
+    IsPerfectClosure IsPiSystem IsPicardLindelof IsPreconnected IsPredArchimedean IsPreirreducible IsPrimePow
+    IsPrimitiveRoot IsPrincipalIdealRing IsProperMap IsPurelyInseparable IsQuotientCoveringMap IsRealClosed
+    IsRegular IsRelLowerSet IsRelPrime IsRelUpperSet IsRetrocompact IsRightContinuous IsRightContinuousOn
+    IsRightRegular IsSMulRegular IsScalarTower IsSelfAdjoint IsSelfInv IsSelfNeg IsSemilinearSet IsSemisimpleModule
+    IsSemisimpleRing IsSepClosed IsSeparable IsSimpleAddGroup IsSimpleGroup IsSimpleModule IsSimpleOrder
+    IsSimpleRing IsSl2Triple IsSquare IsStarNormal IsStarOrtho IsStarPartialIsometry IsStarProjection
+    IsStrictOrderedRing IsStrictlyPositive IsStrongAntichain IsSublattice IsSumSq IsSymmetricAlgebra IsTensorProduct
+    IsTop IsTopologicalAddGroup IsTopologicalGroup IsTopologicallyNilpotent IsTranscendenceBasis IsUltraUniformity
+    IsUltrametricDist IsUnifLocDoublingMeasure IsUniformAddGroup IsUniformEmbedding IsUniformGroup IsUniformInducing
+    IsUnit IsUnital IsUpperSet IsValuativeTopology IsZGroup IsometricContinuousFunctionalCalculus Isometry
+    IsometryClass IsometryEquiv Joined JoinedIn JordanHolderLattice KaehlerDifferential LDL LE LSeries
+    LSeriesSummable LT LTSeries Lagrange Lake Language Lat Lattice LatticeHom LaurentPolynomial LaurentSeries
+    LawfulBitraversable LawfulMonadStateOf Lean LeanExport LeanSearchClient Left LeftInvariantDerivation
+    LeftOrdContinuous Lex LieAlgebra LieDerivation LieEquiv LieHom LieIdeal LieModule LieModuleEquiv LieModuleHom
+    LieRinehartAlgebra LieRinehartSubalgebra LieRing LieSubalgebra LieSubmodule LightCondMod LightCondSet
+    LightCondensed LightProfinite LinOrd LineDeriv LinearAlgebra LinearEquiv LinearGrowth LinearIndepOn
+    LinearIndependent LinearIsometry LinearIsometryEquiv LinearLocallyFiniteOrder LinearMap LinearOrder
+    LinearOrderedAddCommGroup LinearOrderedAddCommGroupWithTop LinearOrderedCommGroup LinearOrderedCommGroupWithZero
+    LinearOrderedField LinearPMap LinearRecurrence LiouvilleNumber LiouvilleWith LipschitzOnWith LipschitzWith List
+    ListSlice Lists Lists' LocalSubring Locale Localization LocalizedModule LocallyBoundedMap
+    LocallyBoundedVariationOn LocallyConstant LocallyConvexSpace LocallyFinite LocallyFiniteOrder LocallyLipschitz
+    LocallyLipschitzOn LowerAdjoint LowerHemicontinuous LowerScottContinuous LowerSemicontinuous
+    LowerSemicontinuousAt LowerSemicontinuousOn LowerSemicontinuousWithinAt LowerSet LucasLehmer MDifferentiable
+    MDifferentiableAt MDifferentiableOn MDifferentiableWithinAt MLList Magma MagmaCat Manifold ManyOneDegree
+    MapClusterPt Mathlib Matrix MatrixEquivTensor Matroid MaxTropical Maximal MaximalFor MaximalSpectrum MeasCat
+    Measurable MeasurableEmbedding MeasurableEquiv MeasurableSet MeasurableSpace Measure MeasureTheory MemHolder
+    Memℓp Meromorphic MeromorphicAt MeromorphicNFAt MeromorphicOn Metric MetricSpace MinTropical Minimal MinimalFor
+    ModN ModP ModelWithCorners ModularForm ModularFormClass ModularGroup Module ModuleCat ModuleCon
+    ModuleFilterBasis MonCat MonadSatisfying Monoid MonoidAlgebra MonoidHom MonoidHomClass MonoidWithZeroHom
+    MonomialOrder Monotone MonotoneOn Monovary MonovaryOn MulAction MulActionHom MulAlgebraNorm MulArchimedeanClass
+    MulArchimedeanOrder MulAut MulChar MulDistribMulAction MulDistribMulActionHom MulEquiv MulEquivClass MulHom
+    MulLECancellable MulMemClass MulOpposite MulRingNorm MulRingSeminorm MulSemiringAction MulSemiringActionHom
+    MultilinearMap Multipliable Multiplicative Multiset MvFunctor MvPFunctor MvPolynomial MvPowerSeries MvQPF NFA
+    NNRat NNReal NONote Nat Ne NeZero NonAssocRing NonAssocSemiring NonUnitalAlgHom NonUnitalAlgebra
+    NonUnitalIsometricContinuousFunctionalCalculus NonUnitalNonAssocSemiring NonUnitalRingHom NonUnitalStarAlgHom
+    NonUnitalStarAlgebra NonUnitalStarRingHom NonUnitalStarSubalgebra NonUnitalStarSubsemiring NonUnitalSubalgebra
+    NonUnitalSubring NonUnitalSubringClass NonUnitalSubsemiring NonUnitalSubsemiringClass NonarchAddGroupNorm
+    NonarchAddGroupSeminorm NonarchimedeanAddGroup NonarchimedeanGroup Nondet Nonempty NonemptyFinLinOrd
+    NonemptyInterval Nonneg NontrivialTopology Normal NormedAddCommGroup NormedAddGroup NormedAddGroupHom
+    NormedAlgebra NormedCommGroup NormedDivisionRing NormedField NormedGroup NormedRing NormedSpace Nucleus Num
+    NumberField NzsNum ODE ONote Odd OmegaCompletePartialOrder OneHom OnePoint OpenAddSubgroup OpenNormalAddSubgroup
+    OpenNormalSubgroup OpenPartialHomeomorph OpenSubgroup Opens Opposite Option OptionT Or Ord Order
+    OrderAddMonoidHom OrderAddMonoidIso OrderBot OrderDual OrderEmbedding OrderHom OrderHomClass OrderIso
+    OrderIsoClass OrderMonoidHom OrderMonoidIso OrderMonoidWithZeroHom OrderRingHom OrderRingIso OrderTop OrderType
+    OrderedFinpartition Ordering Ordinal OrdinalApprox Ordnode Ordset OreLocalization Orientation OrthogonalFamily
+    OrthogonalIdempotents Orthonormal OrthonormalBasis PEquiv PFun PFunctor PLift PMF PNat PProd PSet PSigma PSum
+    PUnit Padic PadicAlgCl PadicComplex PadicInt PadicSeq PairReduction Pairwise Part PartOrd PartOrdEmb
+    PartialDiffeomorph PartialEquiv PartialHomeomorph PartialOrder Partition PartitionOfUnity Partrec Path Pell
+    PerfectClosure PerfectRing Perfection PerfectionMap PeriodPair PhragmenLindelof Pi PiCountable PiLp PiNat
+    PiTensorProduct Plausible Pointed PointedCone PointwiseConvergenceCLM PolishSpace Poly PolyEquivTensor Polygon
+    Polynomial PolynomialLaw PolynomialModule PolynormableSpace PontryaginDual PosNum Positive
+    PositiveContinuousLinearMap PositiveLinearMap PowerBasis PowerSeries PreAbstractSimplicialComplex PreErgodic
+    PreQuasiregular PreTilt PredOrder Prefunctor Preord Preorder PresentedAddGroup PresentedAddMonoid PresentedGroup
+    PresentedMonoid PresheafOfModules PresheafOfModulesOfCommRing PrespectralSpace Primcodable Prime PrimeMultiset
+    PrimeSpectrum PrimitiveSpectrum Primrec PrimrecPred PrimrecRel Primrec₂ PrincipalSeg ProbabilityTheory Prod
+    Profinite ProfiniteAddGrp ProfiniteGrp ProjectiveSpectrum Projectivization ProofWidgets Prop ProperCone
+    PseudoEMetricSpace PseudoEpimorphism PseudoMetric PseudoMetricSpace PythagoreanTriple QPF Qq QuadraticAlgebra
+    QuadraticForm QuadraticMap QuadraticModuleCat Quandle Quantale QuasiErgodic QuasispectrumRestricts Quaternion
+    QuaternionAlgebra QuaternionGroup Quiver Quot QuotSMulTop Quotient QuotientAddGroup QuotientGroup RBTree RCLike
+    RKHS Rack Random Rat RatFunc RayVector ReaderT Real RealRMK RecursiveIn RegularExpression RegularWreathProduct
+    Rel RelEmbedding RelHom RelHomClass RelIso RelSeries Relation Relator Rep Representation RestrictScalars
+    RestrictedProduct Right RightCancelMonoid RightDerivMeasurableAux RightOrdContinuous Ring RingAut RingCat
+    RingCon RingCone RingEquiv RingFilterBasis RingHom RingHomInvPair RingInvo RingNorm RingOfIntegers
+    RingPreordering RingQuot RingSeminorm RingSubgroupsBasis RingTheory RingTopology RootPairing RootedTree SFinKer
+    SModEq SMul SMulCommClass SMulCon SNum SSet SSetPair ST SameRay Sat SatisfiesM SaturatedAddSubmonoid
+    SaturatedSubmonoid Sbtw SchauderBasis SchwartzMap ScottContinuous ScottContinuousOn SemiNormedGrp SemiNormedGrp₁
+    SemiRingCat SemiSimplexCategory SemiconjBy SemidirectProduct Semifield Semigroup SemigroupIdeal Semigrp
+    SemilatInfCat SemilatSupCat SemilatticeInf SemilatticeSup SemilinearIsometryClass SemilinearMapClass
+    SemimoduleCat Seminorm SeminormFamily SeminormedAddCommGroup SeminormedAddGroup SeminormedCommGroup
+    SeminormedGroup Semiquot Semiring SemistandardYoungTableau SeparatedNhds SeparatingDual SeparationQuotient
+    Sequential SequentiallyComplete Set SetLike SetRel SetSemiring Setoid ShareCommon SheafOfModules Shrink
+    ShrinkingLemma Sigma SignType Similar SimpleGraph SimplexCategory SimplexCategoryGenRel SimplicialObject Simps
+    SingularManifold SkewMonoidAlgebra SkewPolynomial SlashInvariantForm SmoothBumpCovering SmoothBumpFunction
+    SmoothPartitionOfUnity SnakeLemma SpecialLinearGroup Specialization Specializes SpectralMap SpectrumRestricts
+    Squarefree StalkSkyscraperPresheafAdjunctionAuxs StandardEtalePair StandardEtalePresentation StandardSubspace
+    StarAlgEquiv StarAlgHom StarAlgebra StarConvex StarMonoidHom StarMulEquiv StarOrderedRing StarRingEquiv
+    StarSubalgebra StarSubsemiring StateCpsT StateRefT' StateT StateTransition Std StieltjesFunction Stirling
+    Stonean Stream' StrictAnti StrictAntiOn StrictConcaveOn StrictConvex StrictConvexOn StrictMono StrictMonoOn
+    String StrongDual StructureGroupoid SubAddAction SubMulAction Subalgebra Subarray Subbimodule Subfield
+    SubfieldClass Subgroup SubgroupClass Sublattice Sublocale Submodule Submonoid SubmonoidClass Subrel
+    Subrepresentation Subring SubringClass Subsemigroup Subsemiring SubsemiringClass Subsingleton Subspace Substring
+    Subtype SuccOrder Sum Summable SummationFilter SupBotHom SupClosed SupHom Sylow Sym Sym2 SymAlg SymbolicDynamics
+    SymmetricAlgebra SymmetricMap SymmetricPower SymplecticGroup System SzemerediRegularity T2Quotient Tactic
+    TangentBundle TannakaDuality Task TateCohomology TemperedDistribution TendstoLocallyUniformly
+    TendstoLocallyUniformlyOn TendstoUniformly TendstoUniformlyOn TendstoUniformlyOnFilter TensorAlgebra TensorPower
+    TensorProduct TensorialAt TestFunction ThreeAPFree ThreeGPFree Thunk TopCat TopCommRingCat TopHom TopModuleCat
+    TopPair TopRep TopologicalAddGroup TopologicalGroup TopologicalSpace Topology TotalAddMonoidAlgebra
+    TotalMonoidAlgebra TotallyBounded Transcendental Traversable Tree TrivSqZeroExt Trunc TruncatedWittVector Tuple
+    Turing TwoP TwoPointing TwoSidedIdeal TypeCat TypeVec UInt16 UInt32 UInt64 UInt8 ULift ULiftable ULower USize UV
+    Ultrafilter UnconditionalSchauderBasis Uniform UniformCauchySeqOn UniformContinuous UniformContinuousOn
+    UniformConvergenceCLM UniformEquiv UniformFun UniformOnFun UniformSpace UniformSpaceCat Unique UniqueAdd
+    UniqueDiffOn UniqueDiffWithinAt UniqueFactorizationMonoid UniqueMDiffOn UniqueMDiffWithinAt UniqueMul
+    UnitAddTorus Unitary Unitization Units UniversalEnvelopingAlgebra UpperHalfPlane UpperHemicontinuous
+    UpperHemicontinuousAt UpperHemicontinuousOn UpperHemicontinuousWithinAt UpperScottContinuous
+    UpperScottContinuousOn UpperSemicontinuous UpperSemicontinuousAt UpperSemicontinuousOn
+    UpperSemicontinuousWithinAt UpperSet Urysohns VAddAssocClass Valuation ValuationRing ValuationSubring
+    ValuativeExtension ValuativeRel ValueDistribution Valued Vector Vector3 VectorBundle VectorBundleCore
+    VectorField VectorFourier VectorPrebundle VertexOperator VitaliFamily VonNeumannAlgebra WCovBy WType Wbtw
+    WeakBilin WeakDual WeakFEPair WeakSpace WeierstrassCurve WellFounded WellFoundedGT WellFoundedLT WfDvdMonoid
+    WithAbs WithBot WithBotTop WithCStarModule WithConv WithIdeal WithLp WithOne WithSeminorms WithTop WithTopology
+    WithVal WithZero WithZeroTopology WittVector WriterT YoungDiagram ZFClass ZFSet ZLattice ZMod ZModModule ZNum
+    ZSpan ZeroAtInftyContinuousMap ZeroHom ZerothHomotopy ZetaAsymptotics Zsqrtd
+  `.trim().split(/\s+/));
+
   const LEAN_BUILTINS = {
     // === TACTICS ===
     "simp": {
@@ -498,6 +742,14 @@
         }
       }
       return null;
+    },
+    /** Whether `x.name` says little about what `x` is: twenty or more types of the library have it. */
+    isCommonField(name) {
+      return COMMON_FIELDS.has(name);
+    },
+    /** Whether a namespace is one of the library's, which projects add to: `Finset`, `MeasureTheory.Measure`. */
+    isLibraryNamespace(name) {
+      return LIBRARY_NAMESPACES.has(String(name).split('.')[0]);
     },
     has(token) {
       return Boolean(this.get(token));
