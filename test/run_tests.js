@@ -191,6 +191,35 @@ console.log("   ✓ Tokenizer verified: extracts simple, dotted, and fine-graine
   assert(!lean(newerFile('lake-manifest.json').code), 'a JSON file\'s lines are not Lean');
   assert(lean(newerFile('Mathlib/My File.lean').code), 'a file the page names unclearly is taken as Lean');
 
+  // A pull request's /changes view: the newer diff with hashed class names, its cells marked by
+  // `data-diff-cell` (Lean-Korea/TeX-LEAN PR 513 showed no hovers at all).
+  const prFile = (path) => {
+    const code = el('span', { class: 'pl-k' }, [], 'import');
+    const marker = el('span', { class: 'diffTextMarker__-vA2jp', 'data-diff-text-marker': 'true' }, [], '+');
+    const hunk = el('div', { class: 'diffTextInner__YYVuoH', 'data-diff-text-inner': 'true' }, [], '@@ -1,6 +1,8 @@');
+    const number = el('td', { class: 'newDiffLineNumber__zAip2k', 'data-diff-cell': 'line-number', 'data-line-number': '1' }, [], '1');
+    const button = el('span', {}, [], 'Add review comment');
+    el('div', { role: 'region', 'aria-labelledby': `pr-${path}` }, [
+      el('h3', { id: `pr-${path}` }, [el('a', {}, [el('code', {}, [], `\u200e${path}\u200e`)])]),
+      el('table', { role: 'grid' }, [el('tbody', {}, [
+        el('tr', {}, [el('td', { class: 'diffHunkCell__gY06Xn', 'data-diff-cell': 'hunk' }, [el('code', { class: 'diffHunkText__ekEQZU' }, [hunk])])]),
+        el('tr', {}, [
+          el('td', { 'data-diff-cell': 'empty' }), number,
+          el('td', { class: 'diffTextCell__iDACzF', 'data-diff-cell': 'text', 'data-line-number': '1' }, [
+            el('code', { class: 'diffText__zi7oZU', 'data-diff-type': 'addition' }, [marker,
+              el('div', { class: 'diffTextInner__YYVuoH', 'data-diff-text-inner': 'true' }, [code])])
+          ])
+        ]),
+        el('tr', {}, [el('td', { colspan: '3' }, [el('form', {}, [el('button', {}, [button])])])])
+      ])])
+    ]);
+    return { code, marker, hunk, number, button };
+  };
+  const pf = prFile('Formal/DF_0/DF_0_1.lean');
+  assert(lean(pf.code) && lean(pf.marker) && lean(pf.hunk), 'a Lean file\'s code in a pull request\'s /changes view is Lean');
+  assert(!lean(pf.number) && !lean(pf.button), 'its line numbers and a review comment\'s button are not Lean');
+  assert(!lean(prFile('lakefile.toml').code), 'its TOML file\'s lines are not Lean');
+
   // The classic diff view: the file named by `data-tagsearch-path`, a comment form in its table.
   const classicFile = (path) => {
     const code = el('span', { class: 'pl-k' }, [], 'theorem');

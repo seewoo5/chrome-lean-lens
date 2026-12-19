@@ -28,16 +28,19 @@
   // The elements that hold one line of code, in GitHub's diff and file views.
   const LINE_CONTAINERS = '.blob-code-inner, .react-code-text, [data-code-text], td.blob-code, [data-tag="diff-line"], pre, code';
 
-  // Where a line's code is drawn: the classic diff's and file page's cells, the newer diff's
-  // `code.diff-text` in its cell (the hunk header's `code.diff-text-cell`).
+  // Where a line's code is drawn: the classic diff's and file page's cells; the newer diff's
+  // `code.diff-text` in its cell (the hunk header's `code.diff-text-cell`), which a pull
+  // request's /changes view marks by attributes instead (`td[data-diff-cell="text"]`, its class
+  // names hashed: `diffTextCell__iDACzF`).
   const CODE_LINES = '.blob-code-inner, .blob-code, .js-file-line, .react-code-text, [data-code-text], ' +
-    '.diff-text-cell, .diff-text, .diff-text-inner, [data-tag="diff-line"], [data-component="diff-line"]';
+    '.diff-text-cell, .diff-text, .diff-text-inner, [data-diff-cell="text"], [data-diff-cell="hunk"], ' +
+    '[data-diff-text-inner], [data-tag="diff-line"], [data-component="diff-line"]';
   // Not code, also where it is in a line or a diff's table: GitHub's controls (a line's `+`, a
   // review comment's form and its buttons), and a line's number (the newer diff writes it in a
   // `code`).
   const NOT_CODE = 'button, [role="button"], a.btn, input, select, textarea, label, ' +
     '[role="menu"], [role="menuitem"], [role="tab"], [role="toolbar"], ' +
-    '.blob-num, .diff-line-number, .react-line-number';
+    '.blob-num, .diff-line-number, .react-line-number, [data-diff-cell="line-number"], [data-diff-cell="empty"]';
   // Rendered Markdown: comments, a pull request's description, READMEs, titles.
   const MARKDOWN = '.markdown-body, .markdown-title, .comment-body';
 
