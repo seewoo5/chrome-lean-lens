@@ -270,7 +270,7 @@
   function isDeletion(el) {
     return el.getAttribute('data-code-marker') === '-' ||
       (el.classList && (el.classList.contains('blob-code-deletion') || el.classList.contains('diff-line-deletion'))) ||
-      Boolean(el.closest && el.closest('.blob-code-deletion, .diff-line-deletion'));
+      Boolean(el.closest && el.closest('.blob-code-deletion, .diff-line-deletion, [data-diff-type="deletion"]'));
   }
 
   /**
@@ -336,17 +336,19 @@
     for (let e = cell; e && e !== row.parentElement; e = e.parentElement) {
       if (typeof e.className === 'string' && DELETION_HINT.test(e.className)) return true;
     }
-    // Newer views mark the line inside the cell: `<code class="… deletion">`.
+    // Newer views mark the line inside the cell: `<code class="… deletion">`, or on a pull
+    // request's /changes view (class names hashed) `<code data-diff-type="deletion">`.
     for (const d of cell.querySelectorAll('[class]')) {
       if (typeof d.className === 'string' && DELETION_HINT.test(d.className)) return true;
     }
-    const marker = cell.querySelector('.diff-text-marker');
+    if (cell.querySelector('[data-diff-type="deletion"]')) return true;
+    const marker = cell.querySelector('.diff-text-marker, [data-diff-text-marker]');
     return Boolean(marker && marker.textContent.trim() === '-');
   }
 
   /** Code text of a diff cell, without a rendered `+`/`-` marker. */
   function cellCodeText(cell) {
-    const inner = cell.querySelector('.diff-text-inner, .blob-code-inner');
+    const inner = cell.querySelector('.diff-text-inner, [data-diff-text-inner], .blob-code-inner');
     return inner ? inner.textContent || '' : stripMarker(cell.textContent || '');
   }
 

@@ -620,9 +620,10 @@
      */
     scanDiffLines(container, filePath) {
       // One selector per view, so a line is never read twice (row + cell) and line
-      // numbers / markers in sibling cells don't leak into the text.
+      // numbers / markers in sibling cells don't leak into the text. (A pull request's /changes
+      // view hashes its class names: `diffTextInner__YYVuoH[data-diff-text-inner]`.)
       const LINE_SELECTORS = [
-        '.diff-text-inner', '.blob-code-inner', '[data-tag="diff-line"]',
+        '.diff-text-inner', '[data-diff-text-inner]', '.blob-code-inner', '[data-tag="diff-line"]',
         '[data-component="diff-line"]', '.react-code-text', 'td.blob-code'
       ];
       let rows = [];
@@ -1037,13 +1038,16 @@
       return null;
     }
 
-    /** Deleted lines in classic (`.blob-code-deletion`, marker `-`) and newer (`code.deletion`) views. */
+    /**
+     * Deleted lines in classic (`.blob-code-deletion`, marker `-`) and newer (`code.deletion`;
+     * on a pull request's /changes view `code[data-diff-type="deletion"]`) views.
+     */
     isDeletedLine(row) {
       if (row.classList && (row.classList.contains('blob-code-deletion') || row.classList.contains('diff-line-deletion'))) {
         return true;
       }
       if (row.getAttribute && row.getAttribute('data-code-marker') === '-') return true;
-      return Boolean(row.closest && row.closest('code.deletion, .blob-code-deletion, .diff-line-deletion'));
+      return Boolean(row.closest && row.closest('code.deletion, .blob-code-deletion, .diff-line-deletion, [data-diff-type="deletion"]'));
     }
 
     /**

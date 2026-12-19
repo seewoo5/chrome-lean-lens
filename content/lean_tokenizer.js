@@ -465,9 +465,12 @@
       return cell.querySelector('.blob-code-inner, .react-code-text, [data-code-text], code') || cell;
     }
 
-    /** Length of a rendered `+`/`-` diff marker at the start of a line container. */
+    /**
+     * Length of a rendered `+`/`-` diff marker at the start of a line container (a pull
+     * request's /changes view marks it `[data-diff-text-marker]`, its class name hashed).
+     */
     static markerLength(container) {
-      const marker = container.querySelector && container.querySelector('.diff-text-marker');
+      const marker = container.querySelector && container.querySelector('.diff-text-marker, [data-diff-text-marker]');
       return marker ? marker.textContent.length : 0;
     }
 

@@ -119,13 +119,15 @@ assert(hoverLemma.subToken === "neg", `Expected subToken neg, got ${hoverLemma?.
 
 console.log("   ✓ Tokenizer verified: extracts simple, dotted, and fine-grained chain tokens.\n");
 
-// Where a hover may start: a Lean file's lines and Markdown's code, not the rest of the page
-// (a review comment's "Add review comment" button showed `Lean.MacroScopesView.review`).
-{
-  // Elements with `closest` for compound selectors (`td.blob-code`, `[role="region"][aria-labelledby]`).
+/**
+ * A small DOM of elements `el(tag, attrs, children, text)` (`text` before the children), with
+ * `closest`, `matches`, `querySelector(All)` for compound selectors (`td.blob-code`,
+ * `[role="region"][aria-labelledby]`, `[data-diff-type="deletion"]`) and the element ids in `byId`.
+ */
+function miniDom() {
   const matches = (el, sel) => sel.split(',').some((one) => {
     const parts = one.trim().match(/^[a-z][\w-]*|\.[\w-]+|#[\w-]+|\[[\w-]+(?:[*$^]?="[^"]*")?\]/g) || [];
-    return parts.length > 0 && parts.every((p) => {
+    return parts.length > 0 && parts.join('') === one.trim() && parts.every((p) => {
       if (p[0] === '.') return (el.className || '').split(/\s+/).includes(p.slice(1));
       if (p[0] === '#') return el.id === p.slice(1);
       if (p[0] === '[') {
@@ -139,17 +141,34 @@ console.log("   ✓ Tokenizer verified: extracts simple, dotted, and fine-graine
   });
   const byId = {};
   const el = (tag, attrs = {}, children = [], text = '') => {
+    const below = () => children.flatMap((c) => [c, ...c.descendants()]);
+    const sibling = (k) => (e.parentElement ? e.parentElement.children[e.parentElement.children.indexOf(e) + k] || null : null);
     const e = {
-      tagName: tag.toUpperCase(), attrs, id: attrs.id || '', className: attrs.class || '', parentElement: null, children,
+      nodeType: 1, tagName: tag.toUpperCase(), attrs, id: attrs.id || '', className: attrs.class || '', parentElement: null, children,
+      classList: { contains: (c) => (attrs.class || '').split(/\s+/).includes(c) },
       get textContent() { return text + children.map((c) => c.textContent).join(''); },
+      get previousElementSibling() { return sibling(-1); },
+      get nextElementSibling() { return sibling(1); },
+      descendants: below,
       getAttribute: (name) => (name in attrs ? attrs[name] : null),
+      hasAttribute: (name) => name in attrs,
+      matches: (sel) => matches(e, sel),
       closest(sel) { for (let n = e; n; n = n.parentElement) if (matches(n, sel)) return n; return null; },
+      querySelectorAll: (sel) => below().filter((d) => matches(d, sel)),
+      querySelector: (sel) => below().find((d) => matches(d, sel)) || null,
       contains(other) { for (let n = other; n; n = n.parentElement) if (n === e) return true; return false; }
     };
     if (attrs.id) byId[attrs.id] = e;
     for (const c of children) c.parentElement = e;
     return e;
   };
+  return { el, byId };
+}
+
+// Where a hover may start: a Lean file's lines and Markdown's code, not the rest of the page
+// (a review comment's "Add review comment" button showed `Lean.MacroScopesView.review`).
+{
+  const { el, byId } = miniDom();
   const saved = { document: context.document, location: context.location };
   context.document = { getElementById: (id) => byId[id] || null };
   const lean = (element, pathname = '/o/r/pull/7/changes') => {
@@ -672,6 +691,61 @@ assert(lm.typeSignature.includes("C ≤ c * Real.exp (e * b)"), `Signature shoul
 const nf = prScanner.find("norm_fourierCoeff_le_of_shift");
 assert(nf && nf.typeSignature.endsWith("‖fourierCoeff f k‖ ≤ M"), `Multi-line signature: ${nf && nf.typeSignature}`);
 assert(!prScanner.find("old_name_deleted"), "Deleted lines must not be indexed");
+
+// A pull request's /changes view: the newer diff with hashed class names, marked by attributes
+// (as Lean-Korea/TeX-LEAN PR 513 has it). Its lines are read, its deleted lines told apart, and
+// a line's `+`/`-` is not part of its columns.
+{
+  const { el } = miniDom();
+  const spans = {};
+  const line = (type, number, text, key) => {
+    const word = el('span', { class: 'pl-k' }, [], text.split(' ')[0]);
+    spans[key] = word;
+    const code = el('code', type ? { class: 'diffText__zi7oZU', 'data-diff-type': type } : { class: 'diffText__zi7oZU' }, [
+      ...(type ? [el('span', { class: 'diffTextMarker__-vA2jp', 'data-diff-text-marker': 'true' }, [], type === 'deletion' ? '-' : '+')] : []),
+      el('div', { class: 'diffTextInner__YYVuoH', 'data-diff-text-inner': 'true' }, [word, el('span', {}, [], text.slice(word.textContent.length))])
+    ]);
+    const side = type === 'deletion' ? 'left' : 'right';
+    return el('tr', { class: 'diffLineRow__K43czL' }, [
+      el('td', { 'data-diff-cell': side === 'left' ? 'line-number' : 'empty', 'data-diff-side': 'left' }, [], side === 'left' ? String(number) : ''),
+      el('td', { 'data-diff-cell': side === 'right' ? 'line-number' : 'empty', 'data-diff-side': 'right' }, [], side === 'right' ? String(number) : ''),
+      el('td', { class: 'diffTextCell__iDACzF', 'data-diff-cell': 'text', 'data-diff-side': side, 'data-line-number': String(number) }, [code])
+    ]);
+  };
+  const region = el('div', { role: 'region', 'aria-labelledby': 'heading-pr' }, [
+    el('table', { role: 'grid' }, [el('tbody', {}, [
+      el('tr', {}, [el('td', { 'data-diff-cell': 'hunk' }, [el('code', { class: 'diffHunkText__ekEQZU' }, [
+        el('div', { class: 'diffTextInner__YYVuoH', 'data-diff-text-inner': 'true' }, [], '@@ -1,3 +1,4 @@')])])]),
+      line(null, 1, 'import Mathlib', 'context'),
+      line('deletion', 2, 'theorem old_thm : True := trivial', 'deleted'),
+      line('addition', 2, 'theorem new_thm (n : ℕ) : n = n := rfl', 'added'),
+      line('addition', 3, 'theorem next_thm : 1 = 1 := rfl', 'next')
+    ])])
+  ]);
+  const cellOf = (key) => spans[key].closest('td');
+
+  prScanner.reset();
+  prScanner.scanDiffLines(region, 'Formal/DF_0/DF_0_1.lean');
+  const added = prScanner.find('new_thm');
+  assert(added && added.lineNumber === 2, `/changes view: new_thm should be indexed at line 2, got ${added && added.lineNumber}`);
+  assert(prScanner.find('next_thm') && prScanner.find('next_thm').lineNumber === 3, '/changes view: next_thm at line 3');
+  assert(!prScanner.find('old_thm'), '/changes view: a deleted line is not indexed');
+
+  const codeOf = (key) => spans[key].closest('code');
+  assert.strictEqual(tokenizer.markerLength(codeOf('added')), 1, '/changes view: the `+` is not a column of the line');
+  assert.strictEqual(tokenizer.markerLength(codeOf('deleted')), 1, '/changes view: the `-` is not a column of the line');
+  assert.strictEqual(tokenizer.markerLength(codeOf('context')), 0, '/changes view: an unchanged line has no marker');
+
+  const lines = (key) => { const d = bc.internal.domLineEls(spans[key]); return d && { idx: d.idx, text: d.els.map(d.text) }; };
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(lines('added'))), {
+    idx: 1, text: ['import Mathlib', 'theorem new_thm (n : ℕ) : n = n := rfl', 'theorem next_thm : 1 = 1 := rfl']
+  }, '/changes view: the new side\'s lines, without the deleted one or markers');
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(lines('deleted'))), {
+    idx: 0, text: ['theorem old_thm : True := trivial']
+  }, '/changes view: a deleted line is read with the deleted lines');
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(bc.internal.lineFor(cellOf('deleted')))), { line: 2, side: 'left' });
+  prScanner.reset();
+}
 
 console.log("   ✓ Local variables, `variable` scope, and newer-view PR scanning verified.\n");
 
