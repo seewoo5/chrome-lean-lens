@@ -119,6 +119,128 @@ assert(hoverLemma.subToken === "neg", `Expected subToken neg, got ${hoverLemma?.
 
 console.log("   ✓ Tokenizer verified: extracts simple, dotted, and fine-grained chain tokens.\n");
 
+// Where a hover may start: a Lean file's lines and Markdown's code, not the rest of the page
+// (a review comment's "Add review comment" button showed `Lean.MacroScopesView.review`).
+{
+  // Elements with `closest` for compound selectors (`td.blob-code`, `[role="region"][aria-labelledby]`).
+  const matches = (el, sel) => sel.split(',').some((one) => {
+    const parts = one.trim().match(/^[a-z][\w-]*|\.[\w-]+|#[\w-]+|\[[\w-]+(?:[*$^]?="[^"]*")?\]/g) || [];
+    return parts.length > 0 && parts.every((p) => {
+      if (p[0] === '.') return (el.className || '').split(/\s+/).includes(p.slice(1));
+      if (p[0] === '#') return el.id === p.slice(1);
+      if (p[0] === '[') {
+        const [, name, op, value] = p.match(/^\[([\w-]+)(?:([*$^]?=)"([^"]*)")?\]$/);
+        const v = el.attrs[name];
+        if (v === undefined) return false;
+        return !op || (op === '=' ? v === value : op === '*=' ? v.includes(value) : op === '$=' ? v.endsWith(value) : v.startsWith(value));
+      }
+      return el.tagName === p.toUpperCase();
+    });
+  });
+  const byId = {};
+  const el = (tag, attrs = {}, children = [], text = '') => {
+    const e = {
+      tagName: tag.toUpperCase(), attrs, id: attrs.id || '', className: attrs.class || '', parentElement: null, children,
+      get textContent() { return text + children.map((c) => c.textContent).join(''); },
+      getAttribute: (name) => (name in attrs ? attrs[name] : null),
+      closest(sel) { for (let n = e; n; n = n.parentElement) if (matches(n, sel)) return n; return null; },
+      contains(other) { for (let n = other; n; n = n.parentElement) if (n === e) return true; return false; }
+    };
+    if (attrs.id) byId[attrs.id] = e;
+    for (const c of children) c.parentElement = e;
+    return e;
+  };
+  const saved = { document: context.document, location: context.location };
+  context.document = { getElementById: (id) => byId[id] || null };
+  const lean = (element, pathname = '/o/r/pull/7/changes') => {
+    context.location = { pathname };
+    return tokenizer.isInsideLeanContext(element);
+  };
+
+  // The newer diff view: a labelled region per file, its line numbers and code in `code`.
+  const newerFile = (path) => {
+    const code = el('span', { class: 'pl-k' }, [], 'theorem');
+    const marker = el('span', { class: 'diff-text-marker' }, [], '+');
+    const number = el('code', {}, [], '12');
+    const plus = el('button', { 'aria-label': 'Comment on line' });
+    const button = el('span', { class: 'label' }, [], 'Add review comment');
+    const prose = el('p', {}, [], 'Leave a comment');
+    const name = el('code', {}, [], `\u200e${path}\u200e`);
+    const region = el('div', { role: 'region', 'aria-labelledby': `h-${path}` }, [
+      el('h3', { id: `h-${path}` }, [el('a', {}, [name])]),
+      // (On a pull request the table is in a `div.blob-wrapper.data.file`, which names no file.)
+      el('div', { class: 'blob-wrapper data file' }, [el('table', { role: 'grid' }, [el('tbody', {}, [
+        el('tr', { class: 'diff-line-row' }, [
+          el('td', { class: 'diff-line-number', role: 'gridcell' }, [number]),
+          el('td', { class: 'diff-text-cell', role: 'gridcell' }, [
+            plus, el('code', { class: 'diff-text addition' }, [marker, el('div', { class: 'diff-text-inner' }, [code])])
+          ])
+        ]),
+        el('tr', {}, [el('td', { colspan: '4' }, [el('form', {}, [prose, el('textarea'), el('button', {}, [button])])])])
+      ])])])
+    ]);
+    return { region, code, marker, number, plus, button, prose, name };
+  };
+  const nf = newerFile('Mathlib/Foo.lean');
+  assert(lean(nf.code) && lean(nf.marker), 'a Lean file\'s code in the newer diff is Lean');
+  assert(!lean(nf.button), 'a review comment\'s button is not Lean');
+  assert(!lean(nf.prose), 'a review comment form\'s prose is not Lean');
+  assert(!lean(nf.number), 'a line\'s number (a `code`) is not Lean');
+  assert(!lean(nf.plus), 'a line\'s comment button is not Lean');
+  assert(!lean(nf.name), 'a file\'s name in its header (a `code`) is not Lean');
+  assert(!lean(newerFile('lake-manifest.json').code), 'a JSON file\'s lines are not Lean');
+  assert(lean(newerFile('Mathlib/My File.lean').code), 'a file the page names unclearly is taken as Lean');
+
+  // The classic diff view: the file named by `data-tagsearch-path`, a comment form in its table.
+  const classicFile = (path) => {
+    const code = el('span', { class: 'pl-k' }, [], 'theorem');
+    const button = el('button', { class: 'btn btn-primary' }, [], 'Add review comment');
+    const prose = el('p', {}, [], 'Markdown is supported');
+    const header = el('span', { class: 'Truncate' }, [], path);
+    const file = el('div', { class: 'file', 'data-tagsearch-path': path }, [
+      el('div', { class: 'file-header' }, [header]),
+      el('table', { class: 'diff-table' }, [el('tbody', {}, [
+        el('tr', {}, [el('td', { class: 'blob-num', 'data-line-number': '12' }),
+          el('td', { class: 'blob-code blob-code-addition' }, [el('span', { class: 'blob-code-inner' }, [code])])]),
+        el('tr', { class: 'inline-comments' }, [el('td', { class: 'line-comments' }, [el('form', {}, [prose, button])])])
+      ])])
+    ]);
+    return { file, code, button, prose, header, num: file.children[1].children[0].children[0].children[0] };
+  };
+  const cf = classicFile('Mathlib/Foo.lean');
+  assert(lean(cf.code, '/o/r/pull/7/files'), 'a Lean file\'s code in the classic diff is Lean');
+  for (const k of ['button', 'prose', 'header', 'num']) assert(!lean(cf[k], '/o/r/pull/7/files'), `the classic diff's ${k} is not Lean`);
+  assert(!lean(classicFile('README.md').code, '/o/r/pull/7/files'), 'a Markdown file\'s lines are not Lean');
+
+  // Markdown: code blocks (unless in another language) and inline code, not prose or buttons.
+  const leanBlock = el('span', {}, [], 'simp');
+  const plainBlock = el('code', {}, [], 'simp');
+  const shellBlock = el('span', {}, [], 'lake');
+  const inline = el('code', {}, [], 'Nat.succ');
+  const prose = el('p', {}, [inline], 'Use ');
+  const copy = el('button', { 'aria-label': 'Copy' });
+  el('div', { class: 'markdown-body' }, [
+    el('div', { class: 'highlight highlight-source-lean4' }, [el('pre', {}, [leanBlock])]),
+    el('div', { class: 'snippet-clipboard-content' }, [el('pre', {}, [plainBlock]), copy]),
+    el('div', { class: 'highlight highlight-source-shell' }, [el('pre', {}, [shellBlock])]),
+    prose
+  ]);
+  assert(lean(leanBlock) && lean(plainBlock) && lean(inline), 'Markdown\'s Lean code, unmarked blocks and inline code are Lean');
+  assert(!lean(shellBlock), 'a shell block is not Lean');
+  assert(!lean(prose) && !lean(copy), 'Markdown\'s prose and its copy button are not Lean');
+
+  // A file page: the textarea over a Lean file's code; elsewhere, nothing but code.
+  const area = el('textarea', { id: 'read-only-cursor-text-area' });
+  assert(lean(area, '/o/r/blob/main/Foo.lean') && !lean(area, '/o/r/blob/main/README.md'), 'a file page\'s code is Lean for a Lean file');
+  assert(!lean(el('span', {}, [], 'review')), 'text outside code is not Lean');
+  assert(!lean(null), 'no element is not Lean');
+
+  context.document = saved.document;
+  if (saved.location === undefined) delete context.location;
+  else context.location = saved.location;
+  console.log("   ✓ Hovers start only in Lean code: not on GitHub's buttons, forms, headers or line numbers.\n");
+}
+
 // 3. Test PR Scanner Logic
 console.log("3. Testing PR Scanner Regex & Declaration Parser...");
 loadScript('content/pr_scanner.js');

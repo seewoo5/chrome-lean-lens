@@ -28,6 +28,19 @@
   // The elements that hold one line of code, in GitHub's diff and file views.
   const LINE_CONTAINERS = '.blob-code-inner, .react-code-text, [data-code-text], td.blob-code, [data-tag="diff-line"], pre, code';
 
+  // Where a line's code is drawn: the classic diff's and file page's cells, the newer diff's
+  // `code.diff-text` in its cell (the hunk header's `code.diff-text-cell`).
+  const CODE_LINES = '.blob-code-inner, .blob-code, .js-file-line, .react-code-text, [data-code-text], ' +
+    '.diff-text-cell, .diff-text, .diff-text-inner, [data-tag="diff-line"], [data-component="diff-line"]';
+  // Not code, also where it is in a line or a diff's table: GitHub's controls (a line's `+`, a
+  // review comment's form and its buttons), and a line's number (the newer diff writes it in a
+  // `code`).
+  const NOT_CODE = 'button, [role="button"], a.btn, input, select, textarea, label, ' +
+    '[role="menu"], [role="menuitem"], [role="tab"], [role="toolbar"], ' +
+    '.blob-num, .diff-line-number, .react-line-number';
+  // Rendered Markdown: comments, a pull request's description, READMEs, titles.
+  const MARKDOWN = '.markdown-body, .markdown-title, .comment-body';
+
   class LeanTokenizer {
     /**
      * Check if a character is part of a Lean identifier.
@@ -541,36 +554,59 @@
     }
 
     /**
-     * Checks if a target DOM element is inside a Lean code block, PR diff, or file view.
-     * Fully compatible with both GitHub's classic diffs and the new React-based /changes view.
+     * Is `element` Lean code: a line of a Lean file (in a diff, classic or newer, or on a file
+     * page), or code in rendered Markdown (a block not written in another language, or inline
+     * code)? Not the rest of the page, also where it is in a diff: a file's header, a line's
+     * number, a review comment's prose, form and buttons.
      */
     static isInsideLeanContext(element) {
       if (!element || typeof element.closest !== 'function') return false; // the document itself
 
-      // GitHub's code view of a Lean file: the pointer is on the textarea over the code.
-      if (element.id === 'read-only-cursor-text-area' && /\.lean$/i.test(window.location.pathname)) return true;
+      // GitHub's code view of a file: the pointer is on the textarea over the code.
+      if (element.id === 'read-only-cursor-text-area') return /\.lean$/i.test(window.location.pathname);
 
-      // 1. Check for standard GitHub diff lines (classic, split, and new React /changes views)
-      const inDiff = element.closest(
-        '.blob-code, .blob-code-inner, tr[data-line-number], [data-tag="diff-line"], ' +
-        '.react-code-text, span[data-code-text], .diff-table, .js-file-line, ' +
-        '[data-component="diff-lines"], [data-component="diff-line"], [data-tag="diff-entry"], ' +
-        '[data-code-marker], .diff-line, [data-line-number], td[class*="blob-code"]'
-      );
+      if (element.closest(NOT_CODE)) return false;
 
-      // 2. Check for code blocks in comments / markdown
-      const inPre = element.closest('pre, code, .highlight-source-lean');
-
-      // 3. Check if on GitHub PR page (/pull/...)
-      const path = window.location.pathname;
-      const isPR = path.includes('/pull/') && (path.includes('/changes') || path.includes('/files') || path.includes('/commits'));
-
-      if (inDiff || inPre) return true;
-      if (isPR && element.closest('[data-component="diff-file"], [data-tag="diff-entry"], .file')) {
-        return true;
+      // Markdown's code: a block or inline code, or a suggested change's lines.
+      const markdown = element.closest(MARKDOWN);
+      if (markdown) {
+        const code = element.closest('pre, code, ' + CODE_LINES);
+        return Boolean(code) && markdown.contains(code) && !this.otherLanguage(code);
       }
 
-      return false;
+      // A line of code, of a Lean file when the page says which file it is in.
+      const line = element.closest(CODE_LINES);
+      if (!line) return false;
+      const path = this.filePathOf(line);
+      return !path || /\.lean$/i.test(path);
+    }
+
+    /**
+     * The path of the file a line of code is in, as the page gives it (classic diff, the newer
+     * diff's labelled region per file, a file page's address); or null.
+     */
+    static filePathOf(line) {
+      const holder = line.closest('[data-file-path], [data-tagsearch-path], [data-path]');
+      if (holder) {
+        return holder.getAttribute('data-file-path') || holder.getAttribute('data-tagsearch-path') ||
+          holder.getAttribute('data-path');
+      }
+      const region = line.closest('[role="region"][aria-labelledby]');
+      const heading = region && document.getElementById(region.getAttribute('aria-labelledby'));
+      const name = heading ? (heading.textContent || '').replace(/[\u200e\u200f]/g, '').trim() : '';
+      if (/^\S+\.\w+$/.test(name)) return name; // (a file's path, not another title)
+      const blob = window.location.pathname.match(/^\/[^/]+\/[^/]+\/blob\/(.+)$/);
+      return blob ? blob[1] : null;
+    }
+
+    /** Is a Markdown code block marked as another language than Lean (```python)? */
+    static otherLanguage(code) {
+      const block = code.closest('[class*="highlight-source-"], [class*="highlight-text-"], pre[lang]');
+      if (!block) return false;
+      const cls = typeof block.className === 'string' ? block.className : '';
+      const m = cls.match(/\bhighlight-(?:source|text)-([\w.+-]+)/);
+      const lang = m ? m[1] : block.getAttribute('lang') || '';
+      return Boolean(lang) && !/^lean/i.test(lang);
     }
   }
 
